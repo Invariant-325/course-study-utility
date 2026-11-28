@@ -22,3 +22,18 @@ test('combine later chapter progress without replacing the active learning state
   assert.equal(result.jobs,learning.jobs);
   assert.equal(learning.items[0].pending,null);
 });
+
+test('auto opens the first known pending leaf ahead of read-only or unknown rows and tries a different leaf next', () => {
+  const html = `<div class="posCatalog_select"><span class="posCatalog_name">1 标题</span></div>
+    <div class="posCatalog_select"><a href="#" class="posCatalog_name">2.1 未知</a></div>
+    <div class="posCatalog_select"><a href="#" class="posCatalog_name">5.5 餐饮工作人员实践</a><span class="catalog_points_yi">1</span></div>
+    <div class="posCatalog_select"><a href="#" class="posCatalog_name">5.6 护理员职业实践</a><span class="catalog_points_yi">1</span></div>`;
+  const dom = new JSDOM(html,{url:'https://unit.chaoxing.com/mycourse/studentstudy',runScripts:'outside-only'});
+  try {
+    dom.window.document.addEventListener('click',event=>event.preventDefault());
+    const first=dom.window.eval(catalogCode({strategy:'auto'}));
+    assert.equal(first.title,'5.5 餐饮工作人员实践');
+    const next=dom.window.eval(catalogCode({strategy:'auto',skipTitles:[first.title]}));
+    assert.equal(next.title,'5.6 护理员职业实践');
+  } finally {dom.window.close()}
+});

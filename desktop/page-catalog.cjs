@@ -31,15 +31,25 @@ function inspectCatalog(clean, action = null, doc = document, readProgress = rea
   const fresh=window.__cxLandingProgress;
   if(doc===document&&fresh?.url===location.href&&Date.now()-fresh.at<45000){for(const row of rows){const item=fresh.data.items.find(i=>i.title===row.title);if(item&&row.pending!==0&&fresh.baseline?.[row.title]===JSON.stringify(readProgress(row.node))){Object.assign(row,{...item,node:row.node,target:row.target,index:row.index});}}}
   if (action) {
-    const actionable=rows.filter(row=>row.target);
-    const row=action.title ? actionable.find(r=>(!action.key||action.key.startsWith('tree-')||'chapter-'+r.index===action.key)&&r.title===action.title) : action.strategy==='auto'?rows.find(r=>!r.locked&&r.complete!==true):actionable.find(r=>!r.locked&&r.pending>0)||actionable.find(r=>!r.locked&&r.complete!==true);
-    if (!row || row.locked) return {ok:false,reason:rows.length?'no-pending-chapter':'no-catalog'};
+    const actionable=rows.filter(row=>row.target&&!row.locked);
+    const skipped=new Set(Array.isArray(action.skipTitles)?action.skipTitles:[]);
+    let row;
+    if(action.title){
+      row=actionable.find(r=>(!action.key||action.key.startsWith('tree-')||'chapter-'+r.index===action.key)&&r.title===action.title);
+    }else{
+      const available=actionable.filter(r=>!skipped.has(r.title));
+      row=available.find(r=>r.pending>0)||available.find(r=>r.complete!==true);
+    }
+    if(!row){
+      const incomplete=rows.some(r=>r.complete!==true);
+      return {ok:false,reason:!rows.length?'no-catalog':incomplete?'no-actionable-chapter':'no-pending-chapter'};
+    }
     const href=row.target.getAttribute('href')||'';
     if (/^(?:https?:|\/)/i.test(href)) {
       let url;try{url=new URL(href,location.href)}catch{return {ok:false,reason:'invalid-link'}}
       if(!/^https?:$/.test(url.protocol)||!/(^|\.)(chaoxing|xuexitong)\.com$/i.test(url.hostname))return {ok:false,reason:'blocked-link'};
     } else if(href && !/^(?:#|javascript:)/i.test(href)) return {ok:false,reason:'blocked-link'};
-    row.target.click();return {ok:true};
+    row.target.click();return {ok:true,title:row.title};
   }
   const walker=doc.createTreeWalker(doc.body,4),parts=[];while(walker.nextNode())parts.push(walker.currentNode.nodeValue);
   const body=String(doc===document&&doc.body?.innerText?doc.body.innerText:parts.join(' '));

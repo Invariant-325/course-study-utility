@@ -180,11 +180,13 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
         if(catalog&&pendingStart){
           const key=catalogFrame.url,attempt=attempted.get(key);
           if(attempt&&Date.now()-attempt.at<4000)return;
-          if(attempt?.count>=3){failPreparation('章节打开失败，可重新选择章节重试');return;}
-          const result=await readFrame(catalogFrame,catalogCode({strategy:getStrategy()}),true);
+          const tried=attempt?.tried||[];
+          if((attempt?.count||0)>=5){failPreparation('尝试打开多个待完成章节后仍未进入学习页');return;}
+          const result=await readFrame(catalogFrame,catalogCode({strategy:getStrategy(),skipTitles:tried}),true);
           if(generation!==startGeneration)return;
           if(result?.reason==='no-pending-chapter'){pendingStart=false;state.phase='complete';return;}
-          attempted.set(key,{at:Date.now(),count:(attempt?.count||0)+1});return;
+          if(result?.reason==='no-actionable-chapter'){failPreparation('目录中还有任务，但找不到可打开的章节入口');return;}
+          attempted.set(key,{at:Date.now(),count:(attempt?.count||0)+1,tried:result?.ok&&result.title?[...tried,result.title]:tried});return;
         }
         for (const frame of all) {
           const key=frame.url;
