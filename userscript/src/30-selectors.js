@@ -76,6 +76,9 @@ const SEL = {
   quizRoot: ['.ans-videoquiz', '[data-video-quiz-root]'],
   quizSubmitButton: ['#videoquiz-submit', '[data-video-quiz-submit]'],
   quizContinueButton: ['#videoquiz-continue', '.ans-videoquiz-continue'],
+  quizSubmitting: '#videoquiz-submitting,[data-video-quiz-submitting]',
+  quizRetryWrong: '#spanNot,#spanNotBack,#spanNotBackPoint,[data-video-quiz-result="wrong"]',
+  quizReplay: '#knowledgeBack,.ans-videoquiz-back',
   quizFeedback: [
     '[data-video-quiz-result]',
     '.videoquiz-result',

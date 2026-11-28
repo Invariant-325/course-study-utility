@@ -468,6 +468,13 @@ async function askVision(payload) {
     ? payload.allowedLetters.map((x) => String(x).toUpperCase()).slice(0, 8)
     : [];
 
+  const rejected = questionId.startsWith('video-quiz:') && Array.isArray(payload?.rejectedAnswers)
+    ? payload.rejectedAnswers.slice(0, 2)
+        .filter(answer => Array.isArray(answer) && answer.length > 0 && answer.length <= 8 &&
+          answer.every(letter => typeof letter === 'string' && /^[A-H]$/.test(letter) && allowedLetters.includes(letter)))
+        .map(answer => [...new Set(answer)].join('、'))
+    : [];
+  const retryHint = rejected.length ? '平台已判错的选项组合（每组独立）：' + rejected.join('；') + '。重新读题，不要返回相同组合。' : '';
   if (!questionId || /[\x00-\x1f]/.test(questionId)) {
     return { ok: false, status: 'unreadable', error: 'INVALID_QUESTION_ID' };
   }
@@ -508,7 +515,7 @@ async function askVision(payload) {
           {
             role: 'user',
             content: [
-              { type: 'text', text:'请直接阅读网页截图中的题目并作答。允许的选项标识：'+allowedLetters.join('、')+'。只返回 type、answers、status 三个 JSON 字段。' },
+              { type: 'text', text:'请直接阅读网页截图中的题目并作答。允许的选项标识：'+allowedLetters.join('、')+'。'+retryHint+'只返回 type、answers、status 三个 JSON 字段。' },
               { type: 'image_url', image_url: { url: 'data:image/png;base64,' + buf.toString('base64') } },
             ],
           },

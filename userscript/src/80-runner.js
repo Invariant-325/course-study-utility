@@ -1125,7 +1125,7 @@ const Runner = (function () {
       if (isStale(token) || R.quizContext !== context) return false;
       reconcilePlayback();
       return !isStale(token) && R.quizContext === context;
-    });
+    }, context.chapter);
   }
 
   // 弹题结束后重新检查播放器与任务状态，再继续播放
@@ -1300,8 +1300,8 @@ const Runner = (function () {
       const video = VideoCtl.current();
       const quiz = window.__cxHost && PauseClassifier.findQuizRoot(video?.ownerDocument);
       if (quiz) {
-        const phase = QuizRunner.snapshot()?.phase;
-        if (phase !== QuizRunner.PHASE.manual) return false;
+        const status = QuizRunner.snapshot();
+        if (status?.phase !== QuizRunner.PHASE.manual || status.manualReview) return false;
         stopQuiz();
         startQuiz(R.runToken, quiz.ownerDocument);
         return true;

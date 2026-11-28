@@ -111,6 +111,9 @@ function createPlaybackController({browser, portal, resources}) {
       }
       const {candidates, runner, video, course} = await observe();
       if (course.verification) return portal.start();
+      if (runner?.state === 'quizWait' && runner.quiz?.manualReview) {
+        return {ok:false,error:runner.quiz.error || '视频弹题需要检查，请打开网页'};
+      }
       if (runner?.state === 'quizWait' && runner.quiz?.phase === 'suggested') {
         return {ok:false,error:'视频弹题已识别，请打开网页确认并提交'};
       }

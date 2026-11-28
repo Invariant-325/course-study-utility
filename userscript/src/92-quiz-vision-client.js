@@ -65,7 +65,7 @@ const QuizVision = (function () {
    * @param {string} questionId 稳定题目 ID
    * @param {string[]} allowedLetters 页面实际选项字母
    */
-  async function ask(imageDataUrl, questionId, allowedLetters) {
+  async function ask(imageDataUrl, questionId, allowedLetters, rejectedAnswers = []) {
     const cfg = readConfig();
     if (!cfg.enabled) return { ok: false, error: '视觉识别未开启', answers: [], status: 'unreadable' };
     if (!imageDataUrl) return { ok: false, error: '没有图片', answers: [], status: 'unreadable' };
@@ -83,7 +83,7 @@ const QuizVision = (function () {
       });
 
       // Desktop uses its built-in host, not the optional Tampermonkey HTTP bridge.
-      const nativeResult = window.__cxHost ? await window.__cxHost.askVision({ questionId, imageBase64: imageDataUrl, allowedLetters: allowedLetters || [] }) : null;
+      const nativeResult = window.__cxHost ? await window.__cxHost.askVision({ questionId, imageBase64: imageDataUrl, allowedLetters: allowedLetters || [], rejectedAnswers }) : null;
       const res = nativeResult ? { status: 200, text: JSON.stringify(nativeResult) } : await gmPost(
         cfg.url + '/vision',
         { 'Content-Type': 'application/json', 'X-Vision-Token': cfg.token },
