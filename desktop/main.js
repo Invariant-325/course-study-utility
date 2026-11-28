@@ -1117,17 +1117,20 @@ function registerIpc() {
   ipcMain.handle('app:setMuted', async (_e, muted) => setAppMuted(muted));
 }
 
+function showMainWindow() {
+  if (!win || win.isDestroyed() || isQuitting) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+}
+
 // ---------------------------------------------------------------- 启动
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
+  bootLog('startup-delegated-to-existing-instance');
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (win && !win.isDestroyed()) {
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    }
-  });
+  app.on('second-instance', showMainWindow);
 
   // ---------------------------------------------------------------- 托盘
 // 收起主窗口后仍能在托盘里看到状态、暂停、结束。
@@ -1176,7 +1179,7 @@ function rebuildTray(statusLine) {
   const menu = Menu.buildFromTemplate([
     { label: statusLine || '尚未进入课程', enabled: false },
     { type: 'separator' },
-    { label: '显示主窗口', click: () => { if (win) { win.show(); win.focus(); } } },
+    { label: '显示主窗口', click: showMainWindow },
     { label: '暂停刷课', click: () => callRunner('pause') },
     { label: '继续刷课', click: () => callRunner('resume') },
     { label: '结束任务', click: () => callRunner('stop') },
@@ -1197,7 +1200,7 @@ function createTray() {
     }
     tray = new Tray(img && !img.isEmpty() ? img : nativeImage.createEmpty());
     rebuildTray('');
-    tray.on('double-click', () => { if (win) { win.show(); win.focus(); } });
+    tray.on('double-click', showMainWindow);
     let lastLine = '';
     trayTimer = setInterval(async () => {
       const line = await readRunnerLine();
@@ -1223,7 +1226,8 @@ app.whenReady().then(async () => {
     createTray();
     await createWindow();
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) { closingWindow = false; createWindow().catch(fatalStartup); }
+      if (win && !win.isDestroyed()) showMainWindow();
+      else if (!isQuitting) { closingWindow = false; createWindow().catch(fatalStartup); }
     });
   }).catch(fatalStartup);
 
