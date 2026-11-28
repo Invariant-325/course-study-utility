@@ -849,7 +849,10 @@ const CourseTree = (function () {
   function chapterName(el) {
     const label = queryFirst(el, SEL.catalogNameNode);
     const title = label?.getAttribute('title');
-    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) return title.trim();
+    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) {
+      const visibleNumber=Dom.textOf(label,160).match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
+      return visibleNumber&&!title.trim().startsWith(visibleNumber[0])?visibleNumber[0]+' '+title.trim():title.trim();
+    }
     const copy = (label || el).cloneNode(true);
     for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
     return Dom.textOf(copy,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();
@@ -3341,6 +3344,8 @@ const Runner = (function () {
   }
 
   async function processPendingQuiz(token, jobs) {
+    const workJobs=jobs.filter(job=>job.type==='work');
+    if(workJobs.length&&workJobs.every(job=>job.state==='finished'))return 'already-done';
     if (Config.get('quizGateEnabled') === false || Config.get('studyStrategy') === 'video-only') return 'off';
     if (typeof CourseTree.findPendingWorkJobs !== 'function') return 'off';
     if (typeof ChapterQuizRunner === 'undefined') return 'off';
@@ -3470,9 +3475,9 @@ const Runner = (function () {
       const tabs=CourseTree.readTaskTabs?.()||{};
       const unfinishedQuiz=jobs.some(j=>j.type==='work'&&j.state!=='finished');
       const onlyFinishedMedia=jobs.length>0&&jobs.every(j=>['video','live','reading'].includes(j.type)&&j.state==='finished');
-      const quizKnown=gate==='entry-unavailable'||tabs.quiz||unfinishedQuiz;
+      const quizKnown=gate==='entry-unavailable'||(tabs.quiz&&gate!=='already-done')||unfinishedQuiz;
       const mediaPending=jobs.some(j=>['video','live','reading'].includes(j.type)&&j.state!=='finished');
-      const canAdvance=active&&!quizKnown&&(onlyFinishedMedia&&tabs.video===true||continuePastUnclassified&&!mediaPending);
+      const canAdvance=active&&!quizKnown&&(onlyFinishedMedia&&tabs.video===true||(continuePastUnclassified||gate==='already-done')&&!mediaPending);
       if(active?.pending!==0&&!canAdvance&&!deferred){
         if(Config.get('quizGateEnabled')===false&&unfinishedQuiz)enterQuizManual('本章习题未完成，自动做题已关闭。开启自动做题，或选择章节后点击做题并提交。');
         else if(quizKnown)enterNeedsReview('检测到本章习题，但未能打开。可以在课程网页打开习题后继续。');
@@ -4714,6 +4719,15 @@ const ChapterQuizAdapter = (function () {
     };
   }
 
+  function isReviewPage(doc = document) {
+    const questions = [...doc.querySelectorAll(QSEL.root)];
+    if (!questions.length) return false;
+    const editable = 'input[type=radio]:not([disabled]),input[type=checkbox]:not([disabled]),textarea:not([readonly]):not([disabled]),[contenteditable=true]';
+    if (questions.some(question => question.querySelector(editable))) return false;
+    if (doc.querySelector(QSEL.submitBtn + ':not([disabled]):not([aria-disabled=true])')) return false;
+    return questions.some(question => /(?:我的答案|我的作答)\s*[:：]/.test(question.textContent || ''));
+  }
+
   // 当前是否处于测验页面
   function detect(doc) {
     const target = doc || document;
@@ -4721,6 +4735,7 @@ const ChapterQuizAdapter = (function () {
       if (!/\/work\/doHomeWorkNew/i.test(String(target.URL || ''))) {
         return { isQuizPage: false, reason: 'url-not-quiz' };
       }
+      if (isReviewPage(target)) return {isQuizPage:false, reviewed:true, reason:'quiz-result'};
       const count = target.querySelectorAll(QSEL.root).length;
       return { isQuizPage: count > 0, count: count, reason: count ? '' : 'no-questions' };
     } catch (e) {
@@ -4828,6 +4843,7 @@ const ChapterQuizAdapter = (function () {
     TYPE_LABELS,
     parse,
     detect,
+    isReviewPage,
     fill,
     verify,
     buttons,
@@ -4939,7 +4955,7 @@ const ChapterQuizRunner = (function () {
   function resolveQuizDoc() {
     // 1) 当前文档本身就是测验页
     try {
-      if (document.querySelector(ChapterQuizAdapter.QSEL.root)) return document;
+      if (document.querySelector(ChapterQuizAdapter.QSEL.root)&&!ChapterQuizAdapter.isReviewPage(document)) return document;
     } catch (e) {
       /* ignore */
     }
@@ -4966,14 +4982,14 @@ const ChapterQuizRunner = (function () {
       } catch (e) {
         hasQuiz = false;
       }
-      if (hasQuiz && QUIZ_URL_RE.test(url)) return doc;
+      if (hasQuiz && QUIZ_URL_RE.test(url) && !ChapterQuizAdapter.isReviewPage(doc)) return doc;
     }
     // 3) 退一步：任何含题目容器的同源文档
     for (const entry of docs) {
       const doc = entry && entry.doc;
       if (!doc) continue;
       try {
-        if (doc.querySelector(ChapterQuizAdapter.QSEL.root)) return doc;
+        if (doc.querySelector(ChapterQuizAdapter.QSEL.root)&&!ChapterQuizAdapter.isReviewPage(doc)) return doc;
       } catch (e) {
         /* ignore */
       }

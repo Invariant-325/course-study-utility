@@ -12,3 +12,9 @@ test('未识别时重新宽幅截图且只重试一次',async()=>{const e=loadEn
 test('持续未识别时显示题号和原因，不填写或提交',async()=>{const e=loadEnv(files,{html:question(4)});let calls=0,filled=0;e.exports.ChapterQuizAdapter.fill=()=>{filled++};e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'capture'}),askVision:async()=>{calls++;return {ok:false,status:'unrecognized',error:'截图无法识别'}}};try{const result=await e.exports.ChapterQuizRunner.runAuto({submit:true});assert.equal(calls,2);assert.equal(filled,0);assert.equal(result.ok,false);assert.match(result.error,/截图无法识别/)}finally{e.window.close()}});
 
 test('鉴权失败不重复计费请求',async()=>{const e=loadEnv(files,{html:question(1)});let calls=0;e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'capture'}),askVision:async()=>{calls++;return {ok:false,status:'unreadable',error:'HTTP_401'}}};try{await e.exports.ChapterQuizRunner.analyze();assert.equal(calls,1)}finally{e.window.close()}});
+
+test('成绩回顾页不截图、不请求模型、不重新提交',async()=>{
+ const e=loadEnv(files,{html:'<div class="TiMu"><div>【单选题】题干</div><ul class="Zy_ulTop"><li>A. 选项</li></ul><div>我的答案：D</div></div>'});
+ let calls=0;e.window.__cxHost={captureQuestion:async()=>{calls++},askVision:async()=>{calls++}};
+ try{assert(e.exports.ChapterQuizAdapter.isReviewPage(e.document));assert.equal(e.exports.ChapterQuizRunner.isQuizPage(),false);assert.equal((await e.exports.ChapterQuizRunner.runAuto({submit:true})).ok,false);assert.equal(calls,0)}finally{e.window.close()}
+});

@@ -661,6 +661,8 @@ const Runner = (function () {
   }
 
   async function processPendingQuiz(token, jobs) {
+    const workJobs=jobs.filter(job=>job.type==='work');
+    if(workJobs.length&&workJobs.every(job=>job.state==='finished'))return 'already-done';
     if (Config.get('quizGateEnabled') === false || Config.get('studyStrategy') === 'video-only') return 'off';
     if (typeof CourseTree.findPendingWorkJobs !== 'function') return 'off';
     if (typeof ChapterQuizRunner === 'undefined') return 'off';
@@ -790,9 +792,9 @@ const Runner = (function () {
       const tabs=CourseTree.readTaskTabs?.()||{};
       const unfinishedQuiz=jobs.some(j=>j.type==='work'&&j.state!=='finished');
       const onlyFinishedMedia=jobs.length>0&&jobs.every(j=>['video','live','reading'].includes(j.type)&&j.state==='finished');
-      const quizKnown=gate==='entry-unavailable'||tabs.quiz||unfinishedQuiz;
+      const quizKnown=gate==='entry-unavailable'||(tabs.quiz&&gate!=='already-done')||unfinishedQuiz;
       const mediaPending=jobs.some(j=>['video','live','reading'].includes(j.type)&&j.state!=='finished');
-      const canAdvance=active&&!quizKnown&&(onlyFinishedMedia&&tabs.video===true||continuePastUnclassified&&!mediaPending);
+      const canAdvance=active&&!quizKnown&&(onlyFinishedMedia&&tabs.video===true||(continuePastUnclassified||gate==='already-done')&&!mediaPending);
       if(active?.pending!==0&&!canAdvance&&!deferred){
         if(Config.get('quizGateEnabled')===false&&unfinishedQuiz)enterQuizManual('本章习题未完成，自动做题已关闭。开启自动做题，或选择章节后点击做题并提交。');
         else if(quizKnown)enterNeedsReview('检测到本章习题，但未能打开。可以在课程网页打开习题后继续。');

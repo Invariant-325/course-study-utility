@@ -214,6 +214,15 @@ const ChapterQuizAdapter = (function () {
     };
   }
 
+  function isReviewPage(doc = document) {
+    const questions = [...doc.querySelectorAll(QSEL.root)];
+    if (!questions.length) return false;
+    const editable = 'input[type=radio]:not([disabled]),input[type=checkbox]:not([disabled]),textarea:not([readonly]):not([disabled]),[contenteditable=true]';
+    if (questions.some(question => question.querySelector(editable))) return false;
+    if (doc.querySelector(QSEL.submitBtn + ':not([disabled]):not([aria-disabled=true])')) return false;
+    return questions.some(question => /(?:我的答案|我的作答)\s*[:：]/.test(question.textContent || ''));
+  }
+
   // 当前是否处于测验页面
   function detect(doc) {
     const target = doc || document;
@@ -221,6 +230,7 @@ const ChapterQuizAdapter = (function () {
       if (!/\/work\/doHomeWorkNew/i.test(String(target.URL || ''))) {
         return { isQuizPage: false, reason: 'url-not-quiz' };
       }
+      if (isReviewPage(target)) return {isQuizPage:false, reviewed:true, reason:'quiz-result'};
       const count = target.querySelectorAll(QSEL.root).length;
       return { isQuizPage: count > 0, count: count, reason: count ? '' : 'no-questions' };
     } catch (e) {
@@ -328,6 +338,7 @@ const ChapterQuizAdapter = (function () {
     TYPE_LABELS,
     parse,
     detect,
+    isReviewPage,
     fill,
     verify,
     buttons,

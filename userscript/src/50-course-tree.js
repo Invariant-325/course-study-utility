@@ -16,7 +16,10 @@ const CourseTree = (function () {
   function chapterName(el) {
     const label = queryFirst(el, SEL.catalogNameNode);
     const title = label?.getAttribute('title');
-    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) return title.trim();
+    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) {
+      const visibleNumber=Dom.textOf(label,160).match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
+      return visibleNumber&&!title.trim().startsWith(visibleNumber[0])?visibleNumber[0]+' '+title.trim():title.trim();
+    }
     const copy = (label || el).cloneNode(true);
     for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
     return Dom.textOf(copy,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();

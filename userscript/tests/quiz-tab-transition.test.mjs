@@ -11,3 +11,14 @@ for(const cross of [false,true])test(cross?'跨域习题通过桌面桥接继续
  if(cross)e.window.__cxHost={chapterQuiz:async request=>{if(request.action==='status')return {ready};if(request.action==='run'){assert(request.submit);answered++;done=true;return {ok:true,phase:'submitted'}}return {ok:true}}};
  try{Runner.start();await new Promise(r=>setTimeout(r,120));assert.equal(opened,1);assert.equal(answered,1);assert.equal(Runner.state(),'completed');}finally{Runner.stop();e.window.close()}
 });
+
+test('本章测验任务点已完成且目录仍有残留时继续推进',async()=>{
+ const e=loadEnv(files),{Runner,CourseTree,Config}=e.exports;let advanced=0, calls=0;
+ Config.set('quizGateEnabled',true);
+ CourseTree.enumerateDetail=()=>({jobs:[{id:'quiz',type:'work',state:'finished'}],inaccessible:[],stats:{unfinished:0,finished:1,unknown:0,documentCount:1}});
+ CourseTree.readTaskTabs=()=>({quiz:true});
+ CourseTree.catalogProgress=()=>({ok:true,total:2,unknown:0,pending:1,items:[{active:true,pending:1},{active:false,pending:1}]});
+ CourseTree.clickNextCatalogItem=()=>{advanced++;return {ok:false,reason:'all-complete'}};
+ e.context.ChapterQuizRunner={isQuizPage:()=>true,runAuto:async()=>{calls++;return {ok:false}}};
+ try{Runner.start();await new Promise(r=>setTimeout(r,100));assert.equal(advanced,1);assert.equal(calls,0)}finally{Runner.stop();e.window.close()}
+});

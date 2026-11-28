@@ -37,3 +37,8 @@ test('auto opens the first known pending leaf ahead of read-only or unknown rows
     assert.equal(next.title,'5.6 护理员职业实践');
   } finally {dom.window.close()}
 });
+
+test('chapter numbers distinguish identical quiz titles even when title attributes omit numbers', () => {
+  const dom = new JSDOM('<div class="posCatalog_select"><span class="posCatalog_name" title="章节测验">5.9 章节测验</span></div><div class="posCatalog_select"><span class="posCatalog_name" title="章节测验">6.5 章节测验</span></div>',{url:'https://unit.chaoxing.com/mycourse/studentstudy',runScripts:'outside-only'});
+  try { assert.deepEqual(Array.from(dom.window.eval(catalogCode()).items,item=>item.title),['5.9 章节测验','6.5 章节测验']); } finally {dom.window.close()}
+});

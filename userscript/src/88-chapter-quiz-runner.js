@@ -99,7 +99,7 @@ const ChapterQuizRunner = (function () {
   function resolveQuizDoc() {
     // 1) 当前文档本身就是测验页
     try {
-      if (document.querySelector(ChapterQuizAdapter.QSEL.root)) return document;
+      if (document.querySelector(ChapterQuizAdapter.QSEL.root)&&!ChapterQuizAdapter.isReviewPage(document)) return document;
     } catch (e) {
       /* ignore */
     }
@@ -126,14 +126,14 @@ const ChapterQuizRunner = (function () {
       } catch (e) {
         hasQuiz = false;
       }
-      if (hasQuiz && QUIZ_URL_RE.test(url)) return doc;
+      if (hasQuiz && QUIZ_URL_RE.test(url) && !ChapterQuizAdapter.isReviewPage(doc)) return doc;
     }
     // 3) 退一步：任何含题目容器的同源文档
     for (const entry of docs) {
       const doc = entry && entry.doc;
       if (!doc) continue;
       try {
-        if (doc.querySelector(ChapterQuizAdapter.QSEL.root)) return doc;
+        if (doc.querySelector(ChapterQuizAdapter.QSEL.root)&&!ChapterQuizAdapter.isReviewPage(doc)) return doc;
       } catch (e) {
         /* ignore */
       }

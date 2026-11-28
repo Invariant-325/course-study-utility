@@ -1,9 +1,19 @@
 const {readChapterProgress,readPlatformHtml,catalogRequestUrl}=require('./catalog-progress.cjs');
 const {cleanChapterTitle} = require('./chapter-title.cjs');
 
+function catalogRowTitle(node, clean, fallback = '') {
+  const label = node.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,.chapter_name,.chapter-name');
+  const normalize = value => clean(String(value || '').replace(/\s+/g,' ').trim().replace(/^\d+\s+(?=\d+[.．]\d+)/,''));
+  const visible = normalize(label?.textContent || node.textContent);
+  const title = normalize(label?.getAttribute('title') || fallback);
+  const number = visible.match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
+  if (!title) return visible;
+  return number && !/^\d+(?:[.．]\d+)+/.test(title) ? number[0]+' '+title : title;
+}
+
 // Runs in each platform frame, including the course landing page before the
 // userscript mounts. Click existing DOM controls; never synthesize signed URLs.
-function inspectCatalog(clean, action = null, doc = document, readProgress = readChapterProgress) {
+function inspectCatalog(clean, action = null, doc = document, readProgress = readChapterProgress, readTitle = catalogRowTitle) {
   const text = e => String(e?.textContent || '').replace(/\s+/g,' ').trim();
   const clickable = e => e.matches('a[href],[onclick],[role=button]') ? e : e.querySelector('a[href],[onclick],[role=button]');
   let nodes = [...doc.querySelectorAll('.posCatalog_select:not(.posCatalog_first),.chapter_item,.chapter-item,.chapter_unit,.chapter-unit,.catalog_item,.catalog-item')];
@@ -20,9 +30,7 @@ function inspectCatalog(clean, action = null, doc = document, readProgress = rea
   const rows = nodes.flatMap((node,index) => {
     const target=clickable(node);
     if (node.matches('.posCatalog_first,.firstLayer,.chapter-heading,.chapter_head')) return [];
-    const label=node.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,.chapter_name,.chapter-name,[title]');
-    let title = label?.getAttribute('title') || text(label) || target?.getAttribute('title') || text(node);
-    title=clean(title.replace(/^\d+\s+(?=\d+[.．]\d+)/,''));
+    const title = readTitle(node,clean,target?.getAttribute('title'));
     if (!title) return [];
     const progress=readProgress(node),pending=progress.pending,done=progress.complete===true;
     const locked=target?.getAttribute('aria-disabled')==='true'||node.matches('.locked,.disabled')||!!node.querySelector('.icon-lock,.chapter-lock');
@@ -58,8 +66,8 @@ function inspectCatalog(clean, action = null, doc = document, readProgress = rea
   return {ok:rows.length>0,source:'course-page',items:rows.map(({node,target,index,...item})=>({key:'chapter-'+index,...item})),summary,
     progress:{items:rows.map(r=>({title:r.title,text:r.title,pending:r.pending,active:r.node.matches('.posCatalog_active,.active')}))},jobs:[],cursor:null};
 }
-function catalogCode(action) {return '('+inspectCatalog.toString()+')('+cleanChapterTitle.toString()+','+JSON.stringify(action||null)+',document,'+readChapterProgress.toString()+')';}
-function refreshCatalogCode(force=false){return `(async()=>{const previous=window.__cxLandingProgress;if(!${!!force}&&previous?.url===location.href&&Date.now()-previous.at<30000)return {ok:true,cached:true};const url=location.href;const baseline=Object.fromEntries([...document.querySelectorAll('.posCatalog_select,.chapter_item,.chapter-item,.catalog_item,.catalog-item')].map(e=>{const label=e.querySelector('.catalog_name,.posCatalog_name,.chapter-title,[title]');return [(${cleanChapterTitle.toString()})(label?.getAttribute('title')||label?.textContent||e.textContent),JSON.stringify((${readChapterProgress.toString()})(e))]}));try{const res=await fetch((${catalogRequestUrl.toString()})(),{credentials:'include',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)});if(!res.ok||location.href!==url)return{ok:false};const doc=new DOMParser().parseFromString(await (${readPlatformHtml.toString()})(res),'text/html');const data=(${inspectCatalog.toString()})(${cleanChapterTitle.toString()},null,doc,${readChapterProgress.toString()});if(!data.ok||location.href!==url)return{ok:false};window.__cxLandingProgress={url,at:Date.now(),data,baseline};return{ok:true};}catch{return{ok:false};}})()`;}
+function catalogCode(action) {return '('+inspectCatalog.toString()+')('+cleanChapterTitle.toString()+','+JSON.stringify(action||null)+',document,'+readChapterProgress.toString()+','+catalogRowTitle.toString()+')';}
+function refreshCatalogCode(force=false){return `(async()=>{const previous=window.__cxLandingProgress;if(!${!!force}&&previous?.url===location.href&&Date.now()-previous.at<30000)return {ok:true,cached:true};const url=location.href;const baseline=Object.fromEntries([...document.querySelectorAll('.posCatalog_select,.chapter_item,.chapter-item,.catalog_item,.catalog-item')].map(e=>[(${catalogRowTitle.toString()})(e,${cleanChapterTitle.toString()}),JSON.stringify((${readChapterProgress.toString()})(e))]));try{const res=await fetch((${catalogRequestUrl.toString()})(),{credentials:'include',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)});if(!res.ok||location.href!==url)return{ok:false};const doc=new DOMParser().parseFromString(await (${readPlatformHtml.toString()})(res),'text/html');const data=(${inspectCatalog.toString()})(${cleanChapterTitle.toString()},null,doc,${readChapterProgress.toString()},${catalogRowTitle.toString()});if(!data.ok||location.href!==url)return{ok:false};window.__cxLandingProgress={url,at:Date.now(),data,baseline};return{ok:true};}catch{return{ok:false};}})()`;}
 // Prefer the live learning page per field and use the other catalog to fill gaps.
 function mergeCatalogProgress(learning, landing) {
   if (!learning?.ok) return landing || learning;
