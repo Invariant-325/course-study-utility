@@ -1,5 +1,89 @@
 const {BrowserWindow,session}=require('electron');
 const {isAllowedNavigationUrl}=require('./browser-policy.cjs');
+// A player quiz is laid out inside an overlay. The cloned player has no video
+// or JavaScript, so its original absolute positions and clipping cannot be reused.
+function layoutVideoQuestion(question) {
+  const reset = (element, styles) => {
+    for (const [property, value] of Object.entries(styles)) {
+      element.style.setProperty(property, value, 'important');
+    }
+  };
+  for (let element = question; element !== document.body; element = element.parentElement) {
+    for (const sibling of element.parentElement.children) {
+      if (sibling !== element && !sibling.matches('style, link[rel=stylesheet]')) {
+        reset(sibling, {display: 'none'});
+      }
+    }
+    reset(element, {
+      position: 'relative', inset: 'auto', transform: 'none',
+      display: 'block', overflow: 'visible', margin: '0', float: 'none',
+      width: '100%', 'max-width': 'none', 'min-width': '0', 'box-sizing': 'border-box',
+      height: 'auto', 'max-height': 'none', 'min-height': '0',
+      contain: 'none', 'clip-path': 'none'
+    });
+    if (element !== question) reset(element, {padding: '0', border: '0'});
+  }
+  // The player sizes this scroll area at runtime. Without the player script
+  // it can collapse to 0px even though its stem and options have valid boxes.
+  for (const panel of question.querySelectorAll('.tkTopic, .tkTopic_title, .tkTopic_con')) {
+    reset(panel, {position: 'relative', inset: 'auto', height: 'auto', 'max-height': 'none', overflow: 'visible'});
+  }
+  for (const controls of question.querySelectorAll('.tkTopic_oper')) {
+    reset(controls, {display: 'none'});
+  }
+  // Without the video behind the transparent quiz, white text needs a dark
+  // canvas. Use the rendered question text to handle light player skins too.
+  let light = 0;
+  let dark = 0;
+  const walker = document.createTreeWalker(question, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const weight = node.textContent.trim().length;
+    const element = node.parentElement;
+    if (!weight || !element.getClientRects().length || element.closest('style, script')) continue;
+    const style = getComputedStyle(element);
+    if (style.visibility !== 'visible') continue;
+    const rgb = style.color.match(/\d+(?:\.\d+)?/g);
+    if (!rgb || rgb.length < 3) continue;
+    const brightness = .2126 * Number(rgb[0]) + .7152 * Number(rgb[1]) + .0722 * Number(rgb[2]);
+    if (brightness >= 150) light += weight;
+    else dark += weight;
+  }
+  const background = light > dark ? '#17191c' : '#ffffff';
+  for (const element of [document.documentElement, document.body]) {
+    reset(element, {height: 'auto', overflow: 'visible', margin: '0', padding: '0', transform: 'none', background});
+  }
+  reset(question, {width: 'calc(100% - 32px)', margin: '16px'});
+}
+
+function measureQuestion(question, video, align = true) {
+  const bounds = question.getBoundingClientRect();
+  let {left, top, right, bottom} = bounds;
+  // The video overlay's outer box can contain just its header. Its stem and
+  // options remain visible below that box and must be included in the crop.
+  if (video) {
+    for (const element of question.querySelectorAll('*')) {
+      const rect = element.getBoundingClientRect();
+      if (!rect.width || !rect.height || getComputedStyle(element).visibility !== 'visible') continue;
+      left = Math.min(left, rect.left);
+      top = Math.min(top, rect.top);
+      right = Math.max(right, rect.right);
+      bottom = Math.max(bottom, rect.bottom);
+    }
+  }
+  if (video && align && (left < 0 || top < 0)) {
+    const x = left < 0 ? Math.ceil(-left) + 8 : 0;
+    const y = top < 0 ? Math.ceil(-top) + 8 : 0;
+    question.style.setProperty('transform', `translate(${x}px, ${y}px)`, 'important');
+    return measureQuestion(question, video, false);
+  }
+  return {
+    left: Math.floor(left), top: Math.floor(top),
+    right: Math.ceil(right), bottom: Math.ceil(bottom),
+    viewportWidth: innerWidth, viewportHeight: innerHeight
+  };
+}
+
 function createQuestionCapture({browser}){
  let busy=false;
  async function bounded(promise,ms){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('capture-timeout')),ms)})]);}finally{clearTimeout(timer)}}
@@ -22,15 +106,17 @@ function createQuestionCapture({browser}){
     if(!isAllowedNavigationUrl(req.url)||req.method!=='GET')return new Response('',{status:403});
     try{return await original.session.fetch(req.url,{headers:{Referer:url},signal:AbortSignal.timeout(5000)})}catch{return new Response('',{status:502})}
    });
-   mirror=new BrowserWindow({show:false,width:Math.max(320,Math.ceil(snapshot.width),Math.min(1800,Math.max(0,Number(request.minWidth)||0))),height:3000,webPreferences:{offscreen:true,session:renderSession,sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,backgroundThrottling:false}});
+   const video=key.startsWith('video-quiz:');
+   mirror=new BrowserWindow({show:false,width:Math.max(video?960:320,Math.ceil(snapshot.width),Math.min(1800,Math.max(0,Number(request.minWidth)||0))),height:3000,webPreferences:{offscreen:true,session:renderSession,sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,backgroundThrottling:false}});
    mirror.webContents.setWindowOpenHandler(()=>({action:'deny'}));
    mirror.webContents.on('will-navigate',(event,next)=>{if(next!==url)event.preventDefault()});
    await bounded(mirror.loadURL(url),10000);
-   const rect=await bounded(mirror.webContents.executeJavaScript(`(async()=>{await document.fonts.ready;const q=document.querySelector('[data-cx-native-capture]');if(!q)return null;for(const img of q.querySelectorAll('img')){if(!img.complete)await img.decode().catch(()=>{});if(!img.naturalWidth)throw new Error('question-image-unavailable')}for(const e of [document.documentElement,document.body])e?.style.setProperty('scroll-behavior','auto','important');q.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});const fonts=new Map();for(const e of [q,...q.querySelectorAll('*')]){if(e.textContent?.trim()){const font=getComputedStyle(e).font;if(font)fonts.set(font,(fonts.get(font)||'')+e.textContent.slice(0,1000))}}await Promise.all([...fonts].map(([font,text])=>document.fonts.load(font,text.slice(0,4000)).catch(()=>[])));await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));const r=q.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})()`,true),5000);
-   if(!rect?.width||rect.x<0||rect.y<0||rect.y+rect.height>3000||rect.x+rect.width>mirror.getContentBounds().width+1)return {ok:false,reason:'题目未完整显示，已停止识别以免漏题'};
+   const rect=await bounded(mirror.webContents.executeJavaScript(`(async()=>{await document.fonts.ready;const q=document.querySelector('[data-cx-native-capture]');if(!q)return null;if(${video}) (${layoutVideoQuestion.toString()})(q);for(const img of q.querySelectorAll('img')){if(!img.complete)await img.decode().catch(()=>{});if(!img.naturalWidth)throw new Error('question-image-unavailable')}for(const e of [document.documentElement,document.body])e?.style.setProperty('scroll-behavior','auto','important');q.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});const fonts=new Map();for(const e of [q,...q.querySelectorAll('*')]){if(e.textContent?.trim()){const font=getComputedStyle(e).font;if(font)fonts.set(font,(fonts.get(font)||'')+e.textContent.slice(0,1000))}}await Promise.all([...fonts].map(([font,text])=>document.fonts.load(font,text.slice(0,4000)).catch(()=>[])));await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return (${measureQuestion.toString()})(q,${video})})()`,true),5000);
+   const width=rect?.right-rect?.left,height=rect?.bottom-rect?.top;
+   if(!(width>0&&height>0)||rect.left<0||rect.top<0||rect.right>rect.viewportWidth||rect.bottom>rect.viewportHeight)return {ok:false,reason:'题目未完整显示，已停止识别以免漏题'};
    await bounded(mirror.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true}),5000);
    await run(mirror.webContents,'new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
-   const image=await bounded(mirror.webContents.capturePage({x:Math.floor(rect.x),y:Math.floor(rect.y),width:Math.ceil(rect.width),height:Math.ceil(rect.height)},{stayHidden:false,stayAwake:true}),5000);
+   const image=await bounded(mirror.webContents.capturePage({x:rect.left,y:rect.top,width,height},{stayHidden:false,stayAwake:true}),5000);
    if(image.isEmpty())return {ok:false,reason:'浏览器题目截图为空'};let result=image;const size=image.getSize();if(Math.max(size.width,size.height)>4096){const scale=4096/Math.max(size.width,size.height);result=image.resize({width:Math.floor(size.width*scale),height:Math.floor(size.height*scale)})}
    return {ok:true,dataUrl:result.toDataURL(),width:result.getSize().width,height:result.getSize().height,source:'browser-screenshot'};
   }catch(error){return {ok:false,reason:error.message==='capture-timeout'?'题目截图超时，请重新打开本章习题':'题目页面或图片尚未加载完成，截图已停止'};}finally{mirror?.destroy();if(renderSession)await renderSession.protocol.unhandle('https');busy=false;}

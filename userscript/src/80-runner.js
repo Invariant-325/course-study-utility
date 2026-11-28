@@ -943,13 +943,14 @@ const Runner = (function () {
   }
 
   function handleVisibleQuiz(token, video) {
-    if (isStale(token) || sm.state() !== 'playing') return false;
+    if (isStale(token) || !['locating', 'playing'].includes(sm.state())) return false;
     const quizRoot = PauseClassifier.findQuizRoot(video?.ownerDocument);
     if (!quizRoot) return false;
     stopWatchdog();
     stopPendingTimers();
     sm.go('quizWait', 'quiz-detected');
-    if (video && !video.paused && !video.ended) video.pause();
+    const quizVideo = video?.ownerDocument === quizRoot.ownerDocument ? video : quizRoot.ownerDocument.querySelector('video');
+    if (quizVideo && !quizVideo.paused && !quizVideo.ended) quizVideo.pause();
     startQuiz(token, quizRoot.ownerDocument);
     publish();
     return true;
@@ -1190,6 +1191,7 @@ const Runner = (function () {
     publish();
 
     (async()=>{
+      if (window.__cxHost && handleVisibleQuiz(token, VideoCtl.current())) return;
       if(Config.get('studyStrategy')==='auto'&&typeof CourseTree.selectFirstIncomplete==='function'){
         await CourseTree.refreshCatalog(true);if(isStale(token))return;
         const first=CourseTree.selectFirstIncomplete();
@@ -1235,8 +1237,16 @@ const Runner = (function () {
   function resume() {
     const state = sm.state();
 
-    // 弹题待处理时点"继续"：结束弹题并交还播放
     if (state === 'quizWait') {
+      const video = VideoCtl.current();
+      const quiz = window.__cxHost && PauseClassifier.findQuizRoot(video?.ownerDocument);
+      if (quiz) {
+        const phase = QuizRunner.snapshot()?.phase;
+        if (phase !== QuizRunner.PHASE.manual) return false;
+        stopQuiz();
+        startQuiz(R.runToken, quiz.ownerDocument);
+        return true;
+      }
       stopQuiz();
       R.runToken++;
       const token = R.runToken;
@@ -1262,6 +1272,7 @@ const Runner = (function () {
 
     (async function () {
       if (sm.state() !== 'locating') sm.go('locating', 'resume');
+      if (window.__cxHost && handleVisibleQuiz(token, VideoCtl.current())) return;
 
       // 当前任务点仍存在且未完成：直接接着播
       if (R.currentJob && R.currentJob.container && R.currentJob.container.isConnected) {

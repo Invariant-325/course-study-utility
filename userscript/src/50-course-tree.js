@@ -18,7 +18,8 @@ const CourseTree = (function () {
     const title = label?.getAttribute('title');
     if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) {
       const visibleNumber=Dom.textOf(label,160).match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
-      return visibleNumber&&!title.trim().startsWith(visibleNumber[0])?visibleNumber[0]+' '+title.trim():title.trim();
+      const titledNumber = /^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/.test(title.trim());
+      return visibleNumber && !titledNumber ? visibleNumber[0]+' '+title.trim() : title.trim();
     }
     const copy = (label || el).cloneNode(true);
     for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
@@ -648,8 +649,11 @@ const CourseTree = (function () {
     return { changed: false, jobs: jobs, signature: signatureOf(jobs) };
   }
 
+  function activeCatalogEntry() { return catalogEntries().items.find(isActiveItem); }
+
   return {
-    activeCatalogKey(){const active=catalogEntries().items.find(isActiveItem);return active?chapterName(active):'';},
+    activeCatalogEntry,
+    activeCatalogKey(){const active=activeCatalogEntry();return active?chapterName(active):'';},
     refreshCatalog,resetTraversal,currentCatalogComplete,selectFirstIncomplete,chapterName,
     enumerate,
     enumerateDetail,

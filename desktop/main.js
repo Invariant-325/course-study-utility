@@ -76,6 +76,7 @@ let coursePortal = null;
 let playbackController=null,manualQuiz=null,chapterQuizBridge=null,questionCapture=null;
 const { createCoursePortal } = require('./course-portal.cjs');
 const { cleanChapterTitle } = require('./chapter-title.cjs');
+const { catalogChapterId, mergeCatalogProgress } = require('./page-catalog.cjs');
 let loginSession = null;
 let closingWindow = false;
 let store = {};
@@ -919,13 +920,15 @@ function registerIpc() {
         var cursor = null;
         try { cursor = a.config && a.config.readCursor ? a.config.readCursor() : null; } catch (e) { cursor = null; }
         var cleanChapter = ${cleanChapterTitle.toString()};
+        var readChapterId = ${catalogChapterId.toString()};
         var items = (cat.items || []).map(function (el) {
           var label=el.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,span[title]');
           var title=cleanChapter(a.tree.chapterName?.(el)||label?.textContent||el.textContent||'');
           var progress=a.tree.readCatalogState?.(el)||{pending:a.tree.readCatalogPending(el)};
-          return {title,...progress};
+          var chapterId = readChapterId(el);
+          return {title,chapterId,...(chapterId?{key:'knowledge-'+chapterId}:{}),...progress};
         });
-        return { ok: true, items: items, progress: prog, summary: sum, cursor: cursor,tabs:a.tree.readTaskTabs?.(), jobs:a.tree.enumerate().map(j=>({type:j.type,state:j.state})) };
+        return { ok: true, items: items, progress: prog, summary: sum, cursor: cursor,activeChapterId:readChapterId(a.tree.activeCatalogEntry?.()),tabs:a.tree.readTaskTabs?.(), jobs:a.tree.enumerate().map(j=>({type:j.type,state:j.state})) };
       } catch (e) {
         return { ok: false, reason: String((e && e.message) || e) };
       }
@@ -938,7 +941,7 @@ function registerIpc() {
         if(value?.ok&&value.items?.length){data=value;break;}
       }
       const landing=await coursePortal.overview();
-      data=require('./page-catalog.cjs').mergeCatalogProgress(data,landing);
+      data=mergeCatalogProgress(data,landing);
       const id=selectedCourseId,key=await progressNamespace();
       if(id!==coursePortal?.status().selected||view!==(browser.studyView||browser.view))return {ok:false,reason:'course-changed'};
       if(data?.ok&&id&&key){
@@ -948,13 +951,16 @@ function registerIpc() {
         const clean=cleanChapterTitle;
         const active=data.progress?.items?.find(i=>i.active);const jobs=data.jobs||[];
         const finished=type=>{const list=jobs.filter(j=>j.type===type);return list.length&&list.every(j=>j.state==='finished')?true:list.some(j=>j.state==='unfinished')?false:null};
-        for(const item of data.items||[]){const title=clean(item.title);const old=saved.chapters[title]||{};
+        const titleCounts=new Map();
+        for(const item of data.items||[]){const title=clean(item.title);titleCounts.set(title,(titleCounts.get(title)||0)+1);}
+        for(const item of data.items||[]){const title=clean(item.title),cacheKey=item.chapterId?'knowledge-'+item.chapterId:title;
+          const old=saved.chapters[cacheKey]||(titleCounts.get(title)===1?{...saved.chapters[title]}:{});
           const known=item.pending!==null&&item.pending!==undefined;
           if(known&&old.pending!==item.pending){delete old.videoDone;delete old.quizDone;delete old.complete;}
           if(known)Object.assign(old,{pending:item.pending,complete:item.pending===0});
           for(const field of ['videoDone','quizDone','completed','total'])if(item[field]!==null&&item[field]!==undefined)old[field]=item[field];
-          if(active&&clean(active.title||active.text)===title&&item.pending!==0){const resource=jobs.find(j=>['live','reading'].includes(j.type));if(resource){old.resourceKind=resource.type;old.videoDone=item.pending===0;old.quizDone=!jobs.some(j=>j.type==='work');}const videoDone=finished('video'),quizDone=finished('work');if(old.videoDone==null&&videoDone!==null)old.videoDone=videoDone;if(old.quizDone==null&&quizDone!==null)old.quizDone=quizDone;Object.assign(old,{hasVideo:jobs.some(j=>['video','live','reading'].includes(j.type))||data.tabs?.video===true,hasQuiz:jobs.some(j=>j.type==='work')||data.tabs?.quiz===true});}
-          saved.chapters[title]=old;Object.assign(item,old);
+          if(active&&(data.activeChapterId&&item.chapterId?data.activeChapterId===item.chapterId:clean(active.title||active.text)===title)&&item.pending!==0){const resource=jobs.find(j=>['live','reading'].includes(j.type));if(resource){old.resourceKind=resource.type;old.videoDone=item.pending===0;old.quizDone=!jobs.some(j=>j.type==='work');}const videoDone=finished('video'),quizDone=finished('work');if(old.videoDone==null&&videoDone!==null)old.videoDone=videoDone;if(old.quizDone==null&&quizDone!==null)old.quizDone=quizDone;Object.assign(old,{hasVideo:jobs.some(j=>['video','live','reading'].includes(j.type))||data.tabs?.video===true,hasQuiz:jobs.some(j=>j.type==='work')||data.tabs?.quiz===true});}
+          saved.chapters[cacheKey]=old;Object.assign(item,old);
         }
         if(jobs.some(j=>['video','live','reading'].includes(j.type))||data.tabs?.video===true)saved.learningContent='yes';else if(data.emptyCatalog===true)saved.learningContent='none';saved.updatedAt=Date.now();saveStore();
       }

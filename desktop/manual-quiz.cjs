@@ -1,5 +1,6 @@
 const {isPlatformUrl}=require('./browser-policy.cjs');
 const {cleanChapterTitle}=require('./chapter-title.cjs');
+const {catalogChapterId}=require('./page-catalog.cjs');
 function createManualQuiz({browser,portal,playback,interval=500,timeout=30000}){
  let generation=0,state={busy:false,phase:'idle',message:''};
  function frames(){const wc=browser.view?.webContents;if(!wc||wc.isDestroyed())return [];const out=[],queue=[wc.mainFrame];while(queue.length&&out.length<100){const f=queue.shift();try{if(isPlatformUrl(f.url))out.push(f);queue.push(...f.frames)}catch{}}return out;}
@@ -16,7 +17,14 @@ function createManualQuiz({browser,portal,playback,interval=500,timeout=30000}){
    while(Date.now()<deadline){
     if(token!==generation||portal.status().selected!==course)return {ok:false,error:'课程已切换，本次做题已停止'};
     let matches=false;const all=frames();
-    for(const f of all){const valid=await f.executeJavaScript(`(()=>{const a=window.__cxNaturalWatchApp;const name=a?.tree?.activeCatalogKey?.();return !!name&&(${cleanChapterTitle.toString()})(name)===${JSON.stringify(cleanChapterTitle(chapter.title))}})()`).catch(()=>false);if(valid){matches=true;break;}}
+    for(const f of all){const valid=await f.executeJavaScript(`(()=>{
+      const tree=window.__cxNaturalWatchApp?.tree;
+      const id=(${catalogChapterId.toString()})(tree?.activeCatalogEntry?.());
+      const key=${JSON.stringify(chapter.key)};
+      if(id&&key.startsWith('knowledge-'))return 'knowledge-'+id===key;
+      const name=tree?.activeCatalogKey?.();
+      return !!name&&(${cleanChapterTitle.toString()})(name)===${JSON.stringify(cleanChapterTitle(chapter.title))};
+    })()`).catch(()=>false);if(valid){matches=true;break;}}
     if(!matches){await new Promise(r=>setTimeout(r,interval));continue;}
     for(const f of all){
      const ready=await f.executeJavaScript('!!window.__cxChapterQuiz?.runner?.isQuizPage?.()').catch(()=>false);
