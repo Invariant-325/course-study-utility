@@ -21,6 +21,7 @@ const Runner = (function () {
     confirmedCount: 0, // 平台确认完成的次数
     pendingConfirm: new Set(), // 用户跳过、待人工确认的 stableKey
     lastError: '',
+    retryOnError: false,
     resumeAttempts: 0,
     recoverySince: 0,
     lastRecoveryAt: 0,
@@ -89,9 +90,11 @@ const Runner = (function () {
     const state = sm.state();
     const quiz = R.quizContext;
     const video = VideoCtl.current();
+    const abandonedFailure = ['blocked','needsReview','awaitingConfirm'].includes(state) &&
+      chapterChanged(R.boundCatalog);
     const abandonedQuiz = quiz && (chapterChanged(quiz.chapter) || !quizDocumentAttached(quiz.doc));
     const abandonedVideo = state === 'playing' && (chapterChanged(R.boundCatalog) || video?.isConnected === false);
-    if (!abandonedQuiz && !abandonedVideo) return;
+    if (!abandonedQuiz && !abandonedVideo && !abandonedFailure) return;
     R.runToken++;
     R.running = false;
     stopQuiz();
@@ -101,8 +104,15 @@ const Runner = (function () {
   }
 
   function snapshot() {
+    const state = sm.state();
+    const quiz = typeof QuizRunner !== 'undefined' ? QuizRunner.snapshot() : null;
+    const retryable = (state === 'blocked' || state === 'awaitingConfirm') ? R.retryOnError
+      : state === 'needsReview' ? sm.noteReason() !== UNCLASSIFIED_TASK
+      : state === 'quizWait' && quiz?.phase === 'manual' && quiz.retryable && !quiz.manualReview;
     return {
-      state: sm.state(),
+      state,
+      retryable: !!retryable,
+      chapterKey: retryable ? activeChapterIdentity() : '',
       stateLabel: sm.label(),
       running: R.running,
       jobTitle: R.currentTitle || (R.currentJob ? R.currentJob.title : ''),
@@ -121,7 +131,7 @@ const Runner = (function () {
       awaitingTries: R.awaitingTries,
       awaitingReason:R.awaitingReason,
       completion: R.completion,
-      quiz: typeof QuizRunner !== 'undefined' ? QuizRunner.snapshot() : null,
+      quiz,
     };
   }
 
@@ -255,9 +265,10 @@ const Runner = (function () {
     VideoCtl.detach();
   }
 
-  function block(reason) {
+  function block(reason, retryable = true) {
     stopAll();
     R.lastError = reason;
+    R.retryOnError = retryable;
     Log.error(reason);
     sm.go('blocked', reason);
     publish();
@@ -302,8 +313,16 @@ const Runner = (function () {
     return !!window.__cxHost && Config.get('studyStrategy') !== 'quiz-only';
   }
 
-  function deferMedia(token, reason) {
+  function deferMedia(token, reason, {retryPlayback = true} = {}) {
     if (isStale(token)) return;
+    if (window.__cxHost && retryPlayback) {
+      const media = VideoCtl.current();
+      R.runToken++;
+      block(reason);
+      if (media && !media.paused) media.pause();
+      stopHostStudy('stop');
+      return;
+    }
     const job = R.currentJob;
     const key = job?.stableKey || job?.id;
     if (!unattendedPlayback() || !key) { block(reason); return; }
@@ -599,7 +618,7 @@ const Runner = (function () {
         goAdvance(token);
         return;
       }
-      if (unattendedPlayback()) { deferMedia(token, '视频已播完但平台尚未确认'); return; }
+      if (unattendedPlayback()) { deferMedia(token, '视频已播完但平台尚未确认', {retryPlayback:false}); return; }
       enterAwaitingConfirm(token, job, timeoutMs);
     }, timeoutMs);
   }
@@ -611,6 +630,7 @@ const Runner = (function () {
     stopWatchdog();
     R.awaitingSince = Date.now();
     R.awaitingTries = 0;
+    R.retryOnError = false;
     R.awaitingReason =
       '等待平台确认超时（' +
       Math.round((Number(waitedMs) || 0) / 1000) +
@@ -704,10 +724,11 @@ const Runner = (function () {
     return false;
   }
 
-  function enterQuizManual(reason) {
+  function enterQuizManual(reason, retryable = false) {
     R.awaitingSince = Date.now();
     R.awaitingTries = 0;
     R.awaitingReason = reason;
+    R.retryOnError = retryable;
     Log.warn(reason);
     sm.go('awaitingConfirm', 'chapter-quiz-manual');
     publish();
@@ -752,12 +773,13 @@ const Runner = (function () {
       const opened = openedTab?{ok:true,by:'chapter-quiz-tab'}:CourseTree.openWorkJob(pending[0]);
       Log.info('打开测验入口：' + (opened.ok ? opened.by : '失败(' + opened.reason + ')'));
       if (!opened.ok) {
-        enterQuizManual('本节有 ' + pending.length + ' 个测验，但找不到可点击入口，请手动完成');
+        enterQuizManual('本节有 ' + pending.length + ' 个测验，但暂时找不到入口', true);
         return 'blocked';
       }
       const appeared = await waitForQuizPage(token, Number(Config.get('quizPageTimeoutMs')) || 20000);
       if (!appeared) {
-        enterQuizManual('已尝试打开测验，但没等到题目出现，请手动完成');
+        if (isStale(token)) return 'blocked';
+        enterQuizManual('已尝试打开测验，但题目没有加载', true);
         return 'blocked';
       }
     }
@@ -783,7 +805,9 @@ const Runner = (function () {
 
     if (!result || !result.ok) {
       const why = result ? (result.phase || '') + ' ' + (result.error || '') : '无返回';
-      enterQuizManual('本章测验自动完成失败（' + why + '），请手动完成后点「继续」');
+      const retryable = ['detect','analyze'].includes(result?.phase) &&
+        !/MISSING_CREDENTIAL|HTTP_(401|403)|未配置.*密钥/.test(result.error || '');
+      enterQuizManual('本章测验自动完成失败（' + why + '）', retryable);
       return 'blocked';
     }
 
@@ -806,7 +830,7 @@ const Runner = (function () {
     const chapterCount = CourseTree.catalogEntries?.().items.length || 0;
     const limit = Math.max(200, chapterCount * 4);
     if (R.advanceGuard > limit) {
-      block('单次运行切换次数已达上限，已停止以避免循环');
+      block('单次运行切换次数已达上限，已停止以避免循环', false);
       return;
     }
     if (sm.state() !== 'advancing') sm.go('advancing', 'advance');
@@ -917,7 +941,7 @@ const Runner = (function () {
 
     if(typeof CourseTree.refreshCatalog==='function')await CourseTree.refreshCatalog();
     if(isStale(token))return;
-    if(Config.get('studyStrategy')==='quiz-only'&&Config.get('quizGateEnabled')!==true){block('仅补测验需要先开启自动做题');return;}
+    if(Config.get('studyStrategy')==='quiz-only'&&Config.get('quizGateEnabled')!==true){block('仅补测验需要先开启自动做题', false);return;}
     if(Config.get('studyStrategy')==='quiz-first'){
       const gate=await processPendingQuiz(token,CourseTree.enumerateDetail().jobs);
       if(gate==='blocked')return;

@@ -1,7 +1,15 @@
 const {app,BrowserWindow,webContents,session,dialog}=require('electron');
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const {spawn}=require('node:child_process');
 const pause=ms=>new Promise(r=>setTimeout(r,ms));dialog.showErrorBox=(title,message)=>console.error(title,message);
-process.env.VISION_API_KEY='test-only-placeholder-credential';const previousFetch=global.fetch;global.fetch=(url,options)=>String(url).includes('api.deepseek.com/chat/completions')?Promise.resolve(new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({questionId:'q_001',type:'single',answers:['A'],status:'ok'})}}],usage:{}}),{headers:{'Content-Type':'application/json'}})):previousFetch(url,options);
+process.env.VISION_API_KEY='test-only-placeholder-credential';
+const previousFetch=global.fetch;
+let lastVisionRequest;
+global.fetch=(url,options)=>{
+ if(!String(url).includes('api.deepseek.com/chat/completions'))return previousFetch(url,options);
+ lastVisionRequest=JSON.parse(options.body);
+ return Promise.resolve(new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({questionId:'q_001',type:'single',answers:['A'],status:'ok'})}}],usage:{}}),{headers:{'Content-Type':'application/json'}}));
+};
 require('../desktop/main.js');
 app.whenReady().then(async()=>{try{
  const ses=session.fromPartition('persist:chaoxing');
@@ -18,6 +26,25 @@ app.whenReady().then(async()=>{try{
  let win;for(let i=0;i<100;i++){win=BrowserWindow.getAllWindows()[0];if(win&&await win.webContents.executeJavaScript('!!window.__cxApp').catch(()=>false))break;await pause(100)}
  const ui=code=>win.webContents.executeJavaScript(code,true);let list;
  for(let i=0;i<100;i++){list=await ui('window.__cxApp.coursesList()');if(list.courses?.length)break;await pause(100)}
+ const relaunch = () => new Promise((resolve,reject)=>{
+  const child=spawn(process.execPath,[__filename,'--user-data-dir='+app.getPath('userData')],{stdio:'ignore',windowsHide:true});
+  const timer=setTimeout(()=>{child.kill();reject(new Error('Second instance did not exit'));},6000);
+  child.once('error',error=>{clearTimeout(timer);reject(error);});
+  child.once('exit',code=>{clearTimeout(timer);if(code===0)resolve();else reject(new Error('Second instance exit: '+code));});
+ });
+ win.close();
+ assert.equal(win.isVisible(),false,'close must hide the existing window to the tray');
+ await relaunch();
+ for(let i=0;i<40&&!win.isVisible();i++)await pause(50);
+ assert.equal(win.isVisible(),true,'second launch must make the hidden window visible');
+ win.minimize();
+ for(let i=0;i<40&&!win.isMinimized();i++)await pause(50);
+ assert.equal(win.isMinimized(),true);
+ await relaunch();
+ for(let i=0;i<40&&win.isMinimized();i++)await pause(50);
+ assert.equal(win.isMinimized(),false,'second launch must restore the minimized window');
+ assert.equal(BrowserWindow.getAllWindows().length,1);
+ console.log('PASS two actual Electron relaunches restore the same hidden or minimized window');
  assert.equal(list.courses.length,1);await ui('window.__cxApp.courseOpen('+JSON.stringify(list.courses[0].id)+')');await pause(200);
  const overview=await ui('window.__cxApp.courseOverview()');assert(overview.data.ok);assert.equal(overview.data.items[0].title,'1.1 章节标题');assert.deepEqual(overview.data.summary,{done:19,total:59});
  list=await ui('window.__cxApp.coursesList()');assert.deepEqual(list.courses[0].progress.summary,{done:19,total:59});
@@ -54,6 +81,13 @@ app.whenReady().then(async()=>{try{
  console.log('PASS real main/preload cross-origin quiz bridge, selected-chapter guard and global submit-off respected');
  const screenshot=await ui('window.__cxApp.evalMain('+JSON.stringify('window.__cxHost.captureQuestion({questionId:"fixture-capture-key"})')+')');assert(screenshot.result.ok,screenshot.result.reason);assert.equal(screenshot.result.source,'browser-screenshot');assert(screenshot.result.dataUrl.startsWith('data:image/png;base64,'));
  const analyzed=await ui('window.__cxApp.askVision('+JSON.stringify({questionId:'local-bound-opaque-id',imageBase64:screenshot.result.dataUrl,allowedLetters:['A','B']})+')');assert(analyzed.ok);assert.equal(analyzed.questionId,'local-bound-opaque-id');assert.deepEqual(analyzed.answers,['A']);console.log('PASS native screenshot through actual preload IPC; model q_001 cannot override local question identity');
+ const retryRequest={questionId:'video-quiz:fixture',imageBase64:screenshot.result.dataUrl,allowedLetters:['A','B','C'],rejectedAnswers:[['B','C'],['not an option']]};
+ assert((await ui('window.__cxApp.askVision('+JSON.stringify(retryRequest)+')')).ok);
+ const instruction=lastVisionRequest.messages[1].content.find(part=>part.type==='text').text;
+ assert.match(instruction,/判错的选项组合.*B、C/);
+ assert.doesNotMatch(instruction,/not an option/);
+ console.log('PASS desktop model request includes each rejected answer combination with validated option IDs');
+
 
  await pause(300);const store=JSON.parse(fs.readFileSync(path.join(app.getPath('userData'),'store.json')));assert(store.courseProgressByAccount);
  await ui('setTimeout(()=>window.__cxApp.windowControl("quit"),100);true');

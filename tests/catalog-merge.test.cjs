@@ -42,3 +42,48 @@ test('chapter numbers distinguish identical quiz titles even when title attribut
   const dom = new JSDOM('<div class="posCatalog_select"><span class="posCatalog_name" title="章节测验">5.9 章节测验</span></div><div class="posCatalog_select"><span class="posCatalog_name" title="章节测验">6.5 章节测验</span></div>',{url:'https://unit.chaoxing.com/mycourse/studentstudy',runScripts:'outside-only'});
   try { assert.deepEqual(Array.from(dom.window.eval(catalogCode()).items,item=>item.title),['5.9 章节测验','6.5 章节测验']); } finally {dom.window.close()}
 });
+
+test('same chapter ID joins differently numbered directories and preserves the live progress', () => {
+  const learning={ok:true,items:[{chapterId:'101',key:'knowledge-101',title:'2.1 1.1 新中国的成立',pending:0}]};
+  const landing={ok:true,items:[
+    {chapterId:'101',key:'knowledge-101',title:'1.1 新中国的成立',pending:2},
+    {chapterId:'102',key:'knowledge-102',title:'1.2 新中国人民政权的巩固',pending:2}
+  ]};
+  const result=mergeCatalogProgress(learning,landing);
+  assert.deepEqual(result.items.map(({title,pending})=>[title,pending]),[
+    ['1.1 新中国的成立',0],['1.2 新中国人民政权的巩固',2]
+  ]);
+  assert.equal(result.items[0].key,'knowledge-101');
+});
+
+test('alias fallback pairs uniquely but never joins different known IDs or ambiguous names', () => {
+  const result = mergeCatalogProgress({ok:true,items:[
+    {title:'2.1  1.1 新中国的成立',pending:0},
+    {title:'2.2 1.2 同名',chapterId:'21',pending:0},
+    {title:'3.1 2.1 测验',pending:0},
+    {title:'4.1 2.1 测验',pending:2},
+  ]},{ok:true,items:[
+    {title:'1.1 新中国的成立',pending:2},
+    {title:'1.2 同名',chapterId:'22',pending:2},
+    {title:'2.1 测验',pending:2}
+  ]});
+  assert.equal(result.items.length,6);
+  assert.equal(result.items[0].title,'1.1 新中国的成立');
+  assert.equal(result.items[0].pending,0);
+  assert.deepEqual(result.items.filter(i=>i.chapterId).map(i=>i.chapterId),['21','22']);
+});
+
+test('duplicate DOM entries of one ID collapse and opening by ID selects the exact chapter', () => {
+  const row = (id,title) => '<div class="posCatalog_select" id="cur'+id+'"><a href="#" class="posCatalog_name">'+title+'</a></div>';
+  const dom=new JSDOM(row('201','2.1 章节测验')+row('201','2.1 章节测验')+row('202','2.1 章节测验'),
+    {url:'https://unit.chaoxing.com/mycourse/studentstudy',runScripts:'outside-only'});
+  try {
+    const data=mergeCatalogProgress(null,dom.window.eval(catalogCode()));
+    assert.deepEqual(Array.from(data.items,item=>item.key),['knowledge-201','knowledge-202']);
+    const clicked=[];
+    dom.window.document.addEventListener('click',event=>{event.preventDefault();clicked.push(event.target.parentElement.id);});
+    assert.equal(dom.window.eval(catalogCode({key:'knowledge-202',title:'章节测验'})).ok,true);
+    assert.deepEqual(clicked,['cur202']);
+    assert.equal(dom.window.eval(catalogCode({key:'knowledge-203',title:'2.1 章节测验'})).ok,false);
+  } finally {dom.window.close();}
+});

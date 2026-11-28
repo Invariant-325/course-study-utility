@@ -33,6 +33,7 @@ const QuizRunner = (function () {
     submitted: false,
     startedAt: 0,
     manualReview: false,
+    retryable: false,
   };
 
   let hooks = {};
@@ -80,6 +81,7 @@ const QuizRunner = (function () {
       suggestion: S.suggestion,
       error: S.error,
       manualReview: S.manualReview,
+      retryable: S.retryable,
       applied: S.applied,
       submitted: S.submitted,
       ai: Llm.stats(),
@@ -106,6 +108,7 @@ const QuizRunner = (function () {
     S.applied = false;
     S.submitted = false;
     S.manualReview = false;
+    S.retryable = false;
     pendingSubmission = null;
     retry = {hash:'',rejected:[]};
     autoSubmitted = false;
@@ -161,6 +164,7 @@ const QuizRunner = (function () {
     pendingSubmission = null;
     S.phase = PHASE.manual;
     S.manualReview = true;
+    S.retryable = false;
     S.error = message;
     publish();
   }
@@ -281,6 +285,7 @@ const QuizRunner = (function () {
         parseWaitSince ||= Date.now();
         if (window.__cxHost && Date.now() - parseWaitSince < 4000) return;
         S.phase = PHASE.manual;
+        S.retryable = true;
         const detail = ({'no-options':'未找到可读选项','unknown-type':'无法确认选项类型','no-stem':'题干尚未加载','too-few-options':'选项不完整','empty-option-text':'选项文字尚未加载'})[question.reason] || '题目结构无法识别';
         S.error = '视频弹题：' + detail;
         console.info('CX_PLAYBACK quiz-parse-unavailable');
@@ -301,6 +306,7 @@ const QuizRunner = (function () {
       }
       S.lastHash = question.hash;
       S.manualReview = false;
+      S.retryable = false;
       S.question = question;
       S.suggestion = null;
       S.applied = false;
@@ -359,7 +365,8 @@ const QuizRunner = (function () {
         if (rejected.length) return requireReview(result.error || '重答时未取得新的答案，请打开网页确认');
         S.phase = PHASE.manual;
         S.error = result.error || '模型未返回可用答案';
-        Log.warn('弹题请求失败：' + S.error + '（不会重试同一题）');
+        S.retryable = !/MISSING_CREDENTIAL|HTTP_(400|401|402|403|404)|未配置.*密钥/.test(S.error);
+        Log.warn('弹题请求失败：' + S.error);
         publish();
         return;
       }
@@ -390,6 +397,7 @@ const QuizRunner = (function () {
       if (S.question && !questionIsCurrent(S.question, token)) return discardResult(token);
       if (retry.rejected.length) return requireReview('重答失败，请打开网页确认');
       S.phase = PHASE.manual;
+      S.retryable = true;
       S.error = '弹题处理异常：' + (e && e.message);
       Log.error(S.error);
       publish();
@@ -482,6 +490,7 @@ const QuizRunner = (function () {
   // ---------- 人工处理 / 结束 ----------
   function dismiss() {
     S.phase = PHASE.manual;
+    S.retryable = false;
     S.error = '已转人工处理，脚本不再对该题调用模型';
     publish();
     return true;

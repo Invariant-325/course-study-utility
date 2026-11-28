@@ -35,7 +35,9 @@ function createCourseBatch({open, start, stop, status, notify, log, now = Date.n
           return;
         }
         const completed = runnerState === 'completed' || phase === 'complete';
+        if (!completed && observed.playback?.retryActive) return;
         const deferred = phase === 'verification' || phase === 'manual' || ['blocked','needsReview','awaitingConfirm'].includes(runnerState) ||
+          observed.playback?.retry?.exhausted ||
           (!run.seenRunner && now() - run.startedAt >= openingLimit) ||
           (run.preparingAt !== null && now() - run.preparingAt >= 90000);
         if (!completed && !deferred) return;

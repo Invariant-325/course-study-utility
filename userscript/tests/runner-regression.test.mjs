@@ -399,7 +399,16 @@ test('视频已经在播且没有 pause 事件时也检测播放器子文档的�
   const media = installVideo(playerDoc.body);
   CourseTree.findVideoInJob = () => media.video;
   let detectedDoc = null;
-  e.context.QuizRunner = {snapshot:()=>null,setHooks(){},start(doc){detectedDoc=doc},stop(){}};
+  let starts = 0;
+  let phase = 'manual';
+  e.window.__cxHost = {};
+  e.context.QuizRunner = {
+    PHASE: {manual: 'manual'},
+    snapshot: () => ({phase}),
+    setHooks() {},
+    start(doc) { detectedDoc = doc; starts++; },
+    stop() {}
+  };
   Config.set('watchdogEnabled', false);
   try {
     assert(Runner.start());
@@ -414,5 +423,85 @@ test('视频已经在播且没有 pause 事件时也检测播放器子文档的�
     media.state.paused=false;
     media.video.dispatchEvent(new playerDoc.defaultView.Event('playing'));
     assert.equal(media.state.paused,true, '弹题仍在时阻止播放器自行恢复');
+    assert.equal(Runner.resume(), true);
+    assert.equal(starts, 2, '桌面的重试应重跑当前弹题');
+    assert.equal(Runner.state(), 'quizWait');
+    assert.equal(media.state.paused, true, '重试不得跳过弹题或恢复播放');
+    phase = 'suggested';
+    assert.equal(Runner.resume(), false, '等待确认时不得重复发送模型请求');
+    assert.equal(starts, 2);
   } finally {Runner.stop();e.window.close()}
+});
+
+test('桌面弹题使用章节身份，手动切章会作废发出的模型请求', async () => {
+  const html='<div id="coursetree"><div id="cur11" class="posCatalog_select posCatalog_active" data-pending="1"><span class="posCatalog_name">同名章节</span></div><div id="cur12" class="posCatalog_select" data-pending="1"><span class="posCatalog_name">同名章节</span></div></div>'+jobHtml('unfinished');
+  const e=loadEnv([...FILES.slice(0,-1),'66-quiz-model.js','67-llm.js','86-quiz-runner.js',FILES.at(-1)],{html});
+  const {Runner,Config}=e.exports;
+  Config.set('quizGateEnabled',true);
+  Config.set('quizAutoSubmit',true);
+  Config.set('watchdogEnabled',false);
+  Config.set('studyStrategy','sequential');
+  e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
+  let respond, submitted=0;
+  e.context.QuizVision={readConfig:()=>({enabled:true}),ask:()=>new Promise(resolve=>{respond=resolve})};
+  const media=installVideo(e.document.querySelector('.ans-job'));
+  try {
+    assert(Runner.start());
+    assert(await waitForState(Runner,'playing'));
+    const quiz=e.document.createElement('div');
+    quiz.className='ans-videoquiz';
+    quiz.innerHTML='<div class="tkItem_title">这是测试用的判断题。</div><label><input type="radio" name="example" value="A">A、对</label><label><input type="radio" name="example" value="B">B、错</label><button id="videoquiz-submit">提交</button>';
+    quiz.getBoundingClientRect=()=>({width:300,height:160});
+    quiz.querySelector('button').addEventListener('click',()=>submitted++);
+    e.document.body.append(quiz);
+    assert(await waitForState(Runner,'quizWait'));
+    for(let i=0;i<40&&!respond;i++) await sleep(20);
+    assert(respond);
+    e.document.querySelector('#cur11').classList.remove('posCatalog_active');
+    e.document.querySelector('#cur12').classList.add('posCatalog_active');
+    respond({ok:true,answers:['A']});
+    assert(await waitForState(Runner,'stopped',1000));
+    assert.equal(quiz.querySelector('input').checked,false);
+    assert.equal(submitted,0);
+    assert.equal(media.state.paused,true);
+  } finally {Runner.stop();e.window.close();}
+});
+
+test('视频弹题失败时只重试本题，提交后恢复原视频', async () => {
+  const e=loadEnv([...FILES.slice(0,-1),'66-quiz-model.js','67-llm.js','86-quiz-runner.js',FILES.at(-1)],{html:jobHtml('unfinished')});
+  const {Runner,Config,QuizRunner}=e.exports;
+  Config.set('quizGateEnabled',true);
+  Config.set('quizAutoSubmit',true);
+  Config.set('watchdogEnabled',false);
+  Config.set('studyStrategy','sequential');
+  e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
+  let calls=0, submitted=0;
+  e.context.QuizVision={readConfig:()=>({enabled:true}),ask:async()=>++calls===1
+    ? {ok:false,error:'模型暂未返回'} : {ok:true,answers:['A']}};
+  const media=installVideo(e.document.querySelector('.ans-job'),{startTime:32});
+  try {
+    assert(Runner.start());
+    assert(await waitForState(Runner,'playing'));
+    const quiz=e.document.createElement('div');
+    quiz.className='ans-videoquiz';
+    quiz.innerHTML='<div class="tkItem_title">这是模拟续播的判断题。</div><label><input type="radio" name="resume" value="A">A、对</label><label><input type="radio" name="resume" value="B">B、错</label><button id="videoquiz-submit">提交</button>';
+    quiz.getBoundingClientRect=()=>({width:300,height:160});
+    quiz.querySelector('button').addEventListener('click',()=>{
+      assert.equal(quiz.querySelector('input[value=A]').checked,true);
+      submitted++;
+      quiz.remove();
+    });
+    e.document.body.append(quiz);
+    assert(await waitForState(Runner,'quizWait'));
+    for(let i=0;i<25&&QuizRunner.snapshot().phase!=='manual';i++)await sleep(20);
+    assert.equal(QuizRunner.snapshot().phase,'manual');
+    assert.equal(calls,1);
+    assert.equal(media.state.paused,true);
+    assert(Runner.resume());
+    assert(await waitForState(Runner,'playing',2500));
+    assert.equal(calls,2);
+    assert.equal(submitted,1);
+    assert.equal(media.state.paused,false);
+    assert.equal(media.state.currentTime,32);
+  } finally {Runner.stop();e.window.close();}
 });

@@ -28,14 +28,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
 
 ## 图标、版本资源与签名
 
-如需写入应用图标、产品名和版本资源，将 `CHAOXING_RCEDIT` 指向 `rcedit-x64.exe`。`Build.ps1` 也会尝试从已安装依赖中定位它。
+打包时会写入应用图标、产品名和版本资源。默认使用 electron-builder 的资源编辑工具，首次运行需要下载 winCodeSign。离线构建时可将 `CHAOXING_RCEDIT` 指向已有的 `rcedit-x64.exe`。
 
 ```powershell
 $env:CHAOXING_RCEDIT = 'C:\tools\rcedit-x64.exe'
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
 ```
 
-`CHAOXING_RCEDIT` 不是启动和打包的必需参数，但缺少它时，EXE 可能保留 Electron 的默认产品名和版本资源。构建日志会给出相应提示。资源写入由 `build/after-pack.cjs` 处理。
+资源写入由 `build/after-pack.cjs` 处理，写入失败时构建会退出。
 
 当前发布的安装包没有发布者数字签名。写入图标和版本资源不会赋予安装包数字签名。
 

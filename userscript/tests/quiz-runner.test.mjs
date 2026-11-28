@@ -277,3 +277,176 @@ test('无原生 radio 的 A、对 / B、错视觉判断题可识别并校验实�
  e.exports.Config.set('quizAutoSubmit',true);
  try{assert(e.exports.QuizRunner.start());for(let i=0;i<20&&!submitted;i++)await sleep(20);assert.equal(requests,1);assert.equal(submitted,1);assert.equal(e.document.querySelector('li').getAttribute('aria-checked'),'true');}finally{e.exports.QuizRunner.stop();e.window.close()}
 });
+
+test('同题干重新挂载时，旧识别结果不会勾选或提交新节点', async () => {
+  const e = env(SINGLE_HTML);
+  const {QuizRunner, Config} = e.exports;
+  let respond, submitted = 0, requests = 0;
+  e.window.__cxHost = {captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
+  e.context.QuizVision = {readConfig:()=>({enabled:true}),ask:()=> {
+    requests++;
+    return new Promise(resolve => { respond = resolve; });
+  }};
+  Config.set('quizGateEnabled',true);
+  Config.set('quizAutoSubmit',true);
+  try {
+    assert(QuizRunner.start());
+    for(let i=0;i<20&&!respond;i++)await sleep(10);
+    assert(respond);
+    const old = e.document.querySelector('.ans-videoquiz');
+    old.outerHTML = SINGLE_HTML;
+    const current = e.document.querySelector('.ans-videoquiz');
+    current.querySelector('#videoquiz-submit').addEventListener('click',()=>submitted++);
+    respond({ok:true,answers:['A']});
+    await sleep(20);
+    assert.equal(current.querySelector('input').checked,false);
+    assert.equal(submitted,0);
+    assert.equal(QuizRunner.snapshot().phase,'detecting');
+    for(let i=0;i<60&&requests<2;i++)await sleep(10);
+    assert.equal(requests,2);
+    respond({ok:true,answers:['B']});
+    await sleep(20);
+    assert.equal(current.querySelector('input[value=B]').checked,true);
+    assert.equal(submitted,1);
+  } finally {QuizRunner.stop();e.window.close();}
+});
+
+function feedbackFixture(type) {
+  const inputs = type === 'multiple' ? 'checkbox' : 'radio';
+  const labels = type === 'judge' ? ['对','错'] : ['甲','乙','丙','丁'];
+  const html = '<div class="ans-videoquiz"><div class="tkItem_title">这是测试平台判错反馈的题目。</div><ul>'+
+    labels.map((label,index)=>{
+      const letter='ABCD'[index];
+      return '<li><label><input name="answer" type="'+inputs+'" value="'+letter+'">'+letter+'、'+label+'</label></li>';
+    }).join('')+'</ul><div class="tkTopic_oper">'+
+    '<button id="videoquiz-submit">提交</button><span id="videoquiz-submitting" style="display:none">正在提交</span>'+
+    '<span id="spanNotBackPoint" style="display:none">回答错误</span><span id="spanHas" style="display:none">回答正确</span>'+
+    '<button id="videoquiz-continue" style="display:none">继续学习</button><button id="knowledgeBack" style="display:none">回看</button>'+
+    '</div></div>';
+  const base=env(html);
+  const {QuizRunner,Config}=base.exports;
+  let answers=[],requests=[],continued=0,replayed=0,closed=0;
+  const show=(node,visible)=>{node.style.display=visible?'':'none';};
+  const root=()=>base.document.querySelector('.ans-videoquiz');
+  const attach=(judge)=>{
+    const target=root(), get=id=>target.querySelector('#'+id);
+    get('videoquiz-continue').addEventListener('click',()=>{continued++;target.remove();});
+    get('knowledgeBack').addEventListener('click',()=>{replayed++;target.remove();});
+    get('videoquiz-submit').addEventListener('click',()=>{
+      const answer=[...target.querySelectorAll('input:checked')].map(option=>option.value).join('');
+      answers.push(answer);
+      show(get('videoquiz-submit'),false);
+      show(get('videoquiz-submitting'),true);
+      setTimeout(()=>{
+        if (!target.isConnected) return;
+        show(get('videoquiz-submitting'),false);
+        const result=judge(answer,answers.length);
+        show(get('spanNotBackPoint'),result!=='correct');
+        show(get('spanHas'),result==='correct');
+        show(get('knowledgeBack'),result==='replay');
+        show(get('videoquiz-continue'),['correct','continue-only'].includes(result));
+        show(get('videoquiz-submit'),result==='wrong');
+      },25);
+    });
+  };
+  base.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
+  Config.set('quizGateEnabled',true);
+  Config.set('quizAutoSubmit',true);
+  QuizRunner.setHooks({onResolved:()=>closed++});
+  return {
+    ...base,QuizRunner,Config,root,answers,requests,attach,
+    replace(){base.document.body.innerHTML=html;},
+    setModel(choose){base.context.QuizVision={readConfig:()=>({enabled:true}),ask:async(_image,_id,_allowed,rejected)=>{
+      requests.push(rejected.map(group=>Array.from(group).join('')).join('|'));
+      return {ok:true,answers:choose(requests.length)};
+    }};},
+    continued:()=>continued,replayed:()=>replayed,closed:()=>closed,
+    cleanup(){QuizRunner.stop();base.window.close();}
+  };
+}
+
+async function until(predicate, timeout=3500) {
+  const deadline=Date.now()+timeout;
+  while(!predicate()&&Date.now()<deadline) await sleep(25);
+  assert(predicate(),'等待平台反馈流程超时');
+}
+
+test('判断题答错后尝试另一个选项，判对后通过平台继续按钮恢复播放',async()=>{
+  const f=feedbackFixture('judge');
+  f.setModel(()=>['A']);
+  f.attach(answer=>answer==='B'?'correct':'wrong');
+  try {
+    assert(f.QuizRunner.start());
+    await until(()=>f.closed()===1);
+    assert.deepEqual(f.answers,['A','B']);
+    assert.equal(f.requests.length,1);
+    assert.equal(f.continued(),1);
+  } finally {f.cleanup();}
+});
+
+test('多选题重答时把上一组判错选项告知模型并取消旧勾选',async()=>{
+  const f=feedbackFixture('multiple');
+  f.setModel(n=>n===1?['A','B']:['B','C']);
+  f.attach(answer=>answer==='BC'?'correct':'wrong');
+  try {
+    assert(f.QuizRunner.start());
+    await until(()=>f.closed()===1);
+    assert.deepEqual(f.requests,['','AB']);
+    assert.deepEqual(f.answers,['AB','BC']);
+  } finally {f.cleanup();}
+});
+
+test('多选模型重复返回被平台判错的组合时停止自动提交',async()=>{
+  const f=feedbackFixture('multiple');
+  f.setModel(()=>['A','B']);
+  f.attach(()=> 'wrong');
+  try {
+    assert(f.QuizRunner.start());
+    await until(()=>f.QuizRunner.snapshot().manualReview);
+    assert.deepEqual(f.answers,['AB']);
+    assert.match(f.QuizRunner.snapshot().error,/仍给出了平台判错/);
+  } finally {f.cleanup();}
+});
+
+test('答错后平台只允许回看时点击原有回看入口，回到同一道题延续重答',async()=>{
+  const f=feedbackFixture('judge');
+  f.setModel(()=>['A']);
+  f.attach(()=> 'replay');
+  try {
+    assert(f.QuizRunner.start(f.document,()=>true,'chapter-1'));
+    await until(()=>f.closed()===1);
+    assert.equal(f.replayed(),1);
+    assert.deepEqual(f.answers,['A']);
+    f.replace();
+    f.attach(answer=>answer==='B'?'correct':'wrong');
+    assert(f.QuizRunner.start(f.document,()=>true,'chapter-1'));
+    await until(()=>f.closed()===2);
+    assert.deepEqual(f.answers,['A','B']);
+    assert.equal(f.requests.length,1);
+  } finally {f.cleanup();}
+});
+
+test('答错且只显示继续时停留在当前题，不自动跳过',async()=>{
+  const f=feedbackFixture('judge');
+  f.setModel(()=>['A']);
+  f.attach(()=> 'continue-only');
+  try {
+    assert(f.QuizRunner.start());
+    await until(()=>f.QuizRunner.snapshot().manualReview);
+    assert.deepEqual(f.answers,['A']);
+    assert.equal(f.continued(),0);
+    assert(f.root());
+  } finally {f.cleanup();}
+});
+
+test('多次被平台拒绝时自动重答最多两轮',async()=>{
+  const f=feedbackFixture('single');
+  f.setModel(n=>['ABCD'[n-1]]);
+  f.attach(()=> 'wrong');
+  try {
+    assert(f.QuizRunner.start());
+    await until(()=>f.QuizRunner.snapshot().manualReview);
+    assert.deepEqual(f.requests,['','A','A|B']);
+    assert.deepEqual(f.answers,['A','B','C']);
+  } finally {f.cleanup();}
+});

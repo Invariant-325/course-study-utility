@@ -213,7 +213,8 @@ async function createWindow() {
     backgroundMaterial: 'mica',
     backgroundColor: '#00000000',
     autoHideMenuBar: true,
-    webPreferences: { icon:path.join(__dirname,'build/icon.ico'),preload: path.join(__dirname, 'preload.js'), contextIsolation: true,
+    icon: path.join(__dirname,'build/icon.ico'),
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true,
       nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
   win.loadFile(path.join(__dirname, 'ui', 'index.html')).catch(fatalStartup);
@@ -230,7 +231,10 @@ async function createWindow() {
   // Use the portal's own course-menu handler after normal platform login.
   coursePortal = createCoursePortal({ browser,getStrategy:()=>{try{return JSON.parse(store['cxNaturalWatch:cfg.studyStrategy']||'"auto"')}catch{return 'auto'}},onActivity:active=>sleepGuard.set('runner',active) });
   studyResources=require('./study-resource.cjs').createStudyResourceController({browser,win});
-  playbackController=require('./playback-controller.cjs').createPlaybackController({browser,portal:coursePortal,resources:studyResources});
+  playbackController=require('./playback-controller.cjs').createPlaybackController({
+    browser, portal:coursePortal, resources:studyResources,
+    onRecovery:active=>sleepGuard.set('playback-recovery',active),
+  });
   questionCapture=require('./question-capture.cjs').createQuestionCapture({browser});
   chapterQuizBridge=require('./chapter-quiz-bridge.cjs').createChapterQuizBridge({browser,getPreferences:()=>({quizGateEnabled:store['cxNaturalWatch:cfg.quizGateEnabled']==='true',quizAutoSubmit:store['cxNaturalWatch:cfg.quizAutoSubmit']==='true'})});
   manualQuiz=require('./manual-quiz.cjs').createManualQuiz({browser,portal:coursePortal,playback:playbackController});
@@ -249,7 +253,7 @@ async function createWindow() {
     (async () => {
       try { flushStore(); await loginSession.flush(); }
       catch { bootLog('close-save-failed'); }
-      try { coursePortal?.close(); browser.close(); } catch (e) {}
+      try { playbackController?.cancelRecovery(); coursePortal?.close(); browser.close(); } catch (e) {}
       win.destroy();
     })();
   });
@@ -595,7 +599,7 @@ function registerIpc() {
   ipcMain.handle('playback:status',async()=>{const value=playbackController?await playbackController.status():{ok:false};sleepGuard.set('playback',['playing','preparing','working'].includes(value.mode));return value;});
   const batch = require('./course-batch.cjs').createCourseBatch({
     open: id => coursePortal.open(id),
-    start: () => coursePortal.start(),
+    start: () => playbackController.command('start', {fromCatalog:true}),
     stop: () => playbackController.command('stop'),
     status: async () => ({portal:coursePortal.status(),playback:await playbackController.status()}),
     notify: result => { if(win&&!win.isDestroyed())win.webContents.send('courses:batchChanged',result || {}); },
@@ -655,8 +659,8 @@ function registerIpc() {
   ipcMain.handle('course:refreshProgress',()=>coursePortal?coursePortal.refreshProgress():{ok:false});
 
   ipcMain.handle('courses:status', () => coursePortal ? coursePortal.status() : {phase:'loading'});
-  ipcMain.handle('courses:start', () => coursePortal ? coursePortal.start() : {ok:false});
-  ipcMain.handle('courses:cancel', () => {batch.cancel();coursePortal?.cancelStart();return {ok:true};});
+  ipcMain.handle('courses:start', () => playbackController?.command('start', {fromCatalog:true}) || {ok:false});
+  ipcMain.handle('courses:cancel', () => {batch.cancel();playbackController?.cancelRecovery();coursePortal?.cancelStart();return {ok:true};});
   ipcMain.handle('window:control', (_event, action) => {
     if (!win || win.isDestroyed()) return { ok: false, error: 'NO_WINDOW' };
     if (action === 'minimize') win.minimize();

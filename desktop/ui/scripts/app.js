@@ -366,7 +366,7 @@ function bindAccount() {
 
   // 从页面读 Runner 快照（沿用旧界面的做法）
   async function readRunner() {
-    if(App?.playbackState){try{const value=await App.playbackState();return {mounted:!!value.runner,snap:{...(value.runner||{}),...(value.video?{video:value.video}:{})},mode:value.mode,busy:value.busy,reason:value.reason};}catch{return {mounted:false,snap:{},mode:'idle'}}}
+    if(App?.playbackState){try{const value=await App.playbackState();return {mounted:!!value.runner,snap:{...(value.runner||{}),...(value.video?{video:value.video}:{})},mode:value.mode,busy:value.busy,reason:value.reason,retry:value.retry};}catch{return {mounted:false,snap:{},mode:'idle'}}}
 
     if (!App || typeof App.evalMain !== 'function') return { mounted: false, snap: {} };
     try {
@@ -531,6 +531,19 @@ function bindAccount() {
     if(onCourse && s.state==='quizWait' && s.quiz?.error){
       issues.push({kind:'warn',title:'视频弹题等待处理',fix:s.quiz.error});
       if(nowChapter)nowChapter.textContent=s.quiz.error;
+    }
+    if (d.retry && d.mode !== 'playing') {
+      const {attempts, limit, nextAt, running, exhausted, reason} = d.retry;
+      const seconds = Math.max(0, Math.ceil((nextAt - Date.now()) / 1000));
+      const label = exhausted ? '自动重试已用完' : running ? '正在自动重试' : '等待自动重试';
+      const detail = exhausted ? '已尝试 ' + limit + ' 次，可手动重试'
+        : running ? '第 ' + attempts + '/' + limit + ' 次'
+        : seconds + ' 秒后进行第 ' + (attempts + 1) + '/' + limit + ' 次重试';
+      if (ctxState) ctxState.textContent = label;
+      if (nowState) nowState.textContent = label;
+      if (nowChapter) nowChapter.textContent = [reason || '学习遇到问题', detail].join(' · ');
+    } else if (d.mode === 'review' && nowChapter && d.reason) {
+      nowChapter.textContent = d.reason;
     }
     ISSUES = issues;
   }

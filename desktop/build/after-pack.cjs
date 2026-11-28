@@ -21,13 +21,18 @@ module.exports = async ctx => {
   for (const locale of ['zh-CN','en-US']) {
     if (!fs.existsSync(path.join(ctx.appOutDir,'locales',locale+'.pak'))) throw new Error('Missing locale '+locale);
   }
+  const version = numericVersion(ctx.packager.appInfo.version);
+  const executable = path.join(output, ctx.packager.appInfo.productFilename + '.exe');
+  const product = ctx.packager.appInfo.productName;
+  const args = [executable, '--set-icon', path.join(ctx.packager.projectDir,'build/icon.ico'),
+    '--set-file-version',version,'--set-product-version',version,
+    '--set-version-string','ProductName',product,
+    '--set-version-string','FileDescription',product,
+    '--set-version-string','OriginalFilename',path.basename(executable)];
   if (process.env.CHAOXING_RCEDIT) {
-    const v = numericVersion(ctx.packager.appInfo.version);
-    execFileSync(process.env.CHAOXING_RCEDIT,[path.join(ctx.appOutDir,'CourseStudyUtility.exe'),
-      '--set-icon',path.join(ctx.packager.projectDir,'build/icon.ico'),
-      '--set-file-version',v,'--set-product-version',v,
-      '--set-version-string','ProductName','课程伴学工具',
-      '--set-version-string','FileDescription','课程伴学工具',
-      '--set-version-string','OriginalFilename','CourseStudyUtility.exe'],{stdio:'inherit'});
+    execFileSync(process.env.CHAOXING_RCEDIT,args,{stdio:'inherit'});
+  } else {
+    const {executeAppBuilder} = require('builder-util');
+    await executeAppBuilder(['rcedit','--args',JSON.stringify(args)]);
   }
 };

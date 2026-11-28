@@ -2,7 +2,7 @@ const {app,BrowserWindow,WebContentsView,session}=require('electron');
 const assert=require('node:assert/strict');const {createPlaybackController}=require('../desktop/playback-controller.cjs');
 app.whenReady().then(async()=>{const ses=session.fromPartition('playback-fixture');await ses.protocol.handle('https',()=>new Response(`<video style="width:320px;height:200px"></video><script>window.mediaPaused=true;window.state='idle';window.running=false;window.calls={start:0,pause:0,resume:0,stop:0};const v=document.querySelector('video');Object.defineProperty(v,'paused',{get:()=>mediaPaused});Object.defineProperty(v,'ended',{get:()=>false});v.pause=()=>{mediaPaused=true};window.__cxNaturalWatchApp={runner:{snapshot:()=>({state,running}),start:()=>{calls.start++;state='playing';running=true;mediaPaused=false;return true},pause:()=>{calls.pause++;state='paused';running=false;mediaPaused=true;return true},resume:()=>{calls.resume++;state='playing';running=true;mediaPaused=false;return true},stop:()=>{calls.stop++;state='stopped';running=false;mediaPaused=true}}};</script>`,{headers:{'Content-Type':'text/html'}}));
 const win=new BrowserWindow({show:false});const view=new WebContentsView({webPreferences:{session:ses}});win.contentView.addChildView(view);view.setBounds({x:0,y:0,width:900,height:700});let pending=false;
-const controller=createPlaybackController({browser:{view},portal:{status:()=>({pendingStart:pending}),cancelStart:()=>{pending=false},start:async()=>{pending=true;return{ok:true,pending:true}}}});const js=c=>view.webContents.executeJavaScript(c,true);
+const controller=createPlaybackController({browser:{view},portal:{status:()=>({selected:'fixture-course',pendingStart:pending}),cancelStart:()=>{pending=false},start:async()=>{pending=true;return{ok:true,pending:true}}}});const js=c=>view.webContents.executeJavaScript(c,true);
 try{
 await view.webContents.loadURL('https://unit.chaoxing.com/mycourse/studentstudy');assert.equal((await controller.status()).mode,'idle');
 assert((await controller.command('start')).ok);assert.equal((await controller.status()).mode,'playing');assert((await controller.command('start')).ok);assert.equal(await js('calls.start'),1);
@@ -12,6 +12,19 @@ await js('mediaPaused=true;true');assert.equal((await controller.status()).mode,
 await js("state='paused';running=false;mediaPaused=false;true");assert.equal((await controller.status()).mode,'playing');await controller.command('pause');assert(await js('mediaPaused'));
 console.log('PASS manual website pause/play overrides stale runner display, controls still act on media');
 await controller.command('stop');assert.equal((await controller.status()).mode,'idle');assert(await js('mediaPaused'));
+await controller.command('start');
+await js(`window.__cxNaturalWatchApp.runner.snapshot=()=>({state,running,retryable:state==='blocked',chapterKey:'fixture',lastError:'fixture playback fault'});
+state='blocked';mediaPaused=true;calls.resume=0;true`);
+const waitFor=async (check,timeout)=>{const until=Date.now()+timeout;while(Date.now()<until){if(await check())return;await new Promise(resolve=>setTimeout(resolve,150));}assert.fail('Timed out waiting for recovery');};
+await waitFor(async()=>!!(await controller.status()).retry,3000);
+const retryAt=(await controller.status()).retry.nextAt;
+assert.equal((await controller.status()).reason,'fixture playback fault');
+assert.equal(await js('calls.resume'),0);
+await waitFor(async()=>await js('calls.resume')===1,18000);
+assert(Date.now()>=retryAt,'Electron must wait the full countdown');
+assert.equal((await controller.status()).mode,'playing');
+await controller.command('stop');
+console.log('PASS actual Electron runner retries a recoverable fault after the 15-second countdown');
 await js('window.__cxNaturalWatchApp=null;document.querySelector("video").remove();true');await controller.command('start');assert.equal((await controller.status()).mode,'preparing');await controller.command('pause');assert.equal(pending,false);assert.equal((await controller.status()).mode,'idle');
 console.log('PASS stop and cancel-pending prevent delayed restart');
 view.webContents.close();win.destroy();app.quit();}catch(e){console.error(e.stack);app.exit(1)}});

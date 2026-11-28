@@ -1,6 +1,9 @@
 const {readFrame, withDeadline} = require('./playback-deadline.cjs');
 const {isPlatformUrl} = require('./browser-policy.cjs');
 
+const RETRY_DELAY = 15000;
+const MAX_RETRIES = 5;
+
 function inspectPlayback() {
   const runner = window.__cxNaturalWatchApp?.runner;
   runner?.reconcilePlayback?.();
@@ -27,8 +30,26 @@ function modeFor(runner, video, course) {
   return state === 'playing' ? 'playing' : 'idle';
 }
 
-function createPlaybackController({browser, portal, resources}) {
+function failureReason(runner, course) {
+  const popup = runner?.state === 'quizWait' ? runner.quiz : null;
+  return course.verification ? (course.verification.kind === 'face' ? '等待人脸验证' : '等待登录')
+    : course.phase === 'manual' ? course.error
+    : popup?.error || (popup?.phase === 'suggested' ? '视频弹题等待在网页确认' : '') ||
+      runner?.awaitingReason || runner?.lastError || runner?.completion?.reasons?.join('；') ||
+      runner?.blockedReason || runner?.noteReason || '';
+}
+
+function recoveryAction(runner, course) {
+  if (course.verification || course.pendingStart || ['login','verification','complete'].includes(course.phase)) return '';
+  if (runner?.retryable === true) return 'resume';
+  if (course.phase === 'manual' && course.error && (!runner || runner.state === 'idle')) return 'prepare';
+  return '';
+}
+
+function createPlaybackController({browser, portal, resources, onRecovery = () => {}}) {
   let busy = false;
+  let tracking = null, retry = null, monitor = null, checking = false, automatic = null;
+  let intent = 0;
   const score = runner => runner.running ? 3 : runner.state === 'paused' ? 2
     : ['needsReview','blocked','awaitingConfirm'].includes(runner.state) ? 1 : 0;
 
@@ -63,7 +84,6 @@ function createPlaybackController({browser, portal, resources}) {
 
   async function status() {
     const {runner, video, course} = await observe();
-    const popup = runner?.state === 'quizWait' ? runner.quiz : null;
     let resource = resources && runner?.state !== 'quizWait' && !course.verification
       ? await withDeadline(resources.status(),3500,null).catch(()=>null)
       : null;
@@ -71,14 +91,89 @@ function createPlaybackController({browser, portal, resources}) {
       await withDeadline(resources.stop(),3500,null).catch(()=>null);
       resource = null;
     }
-    const reason = course.verification ? (course.verification.kind === 'face' ? '等待人脸验证' : '等待登录')
-      : course.phase === 'manual' ? course.error
-      : popup?.error || (popup?.phase === 'suggested' ? '视频弹题等待在网页确认' : '') ||
-        runner?.awaitingReason || runner?.lastError || runner?.completion?.reasons?.join('；') ||
-        runner?.blockedReason || runner?.noteReason || '';
+    const recovering = tracking && tracking.selected === course.selected && !course.verification &&
+      !['login','verification','complete'].includes(course.phase) &&
+      !['paused','stopped','completed'].includes(runner?.state);
+    const retryStatus = recovering && retry ? {...retry, limit:MAX_RETRIES} : null;
     return {ok:true, runner, video:resource?.active ? resource.media : video, busy,
       mode:resource?.active ? (resource.paused ? 'paused' : 'playing') : modeFor(runner, video, course),
-      reason:resource?.active ? resource.reason : reason};
+      reason:resource?.active ? resource.reason : failureReason(runner, course),
+      retry:retryStatus,
+      retryActive:!!(recovering && (retryStatus ? !retryStatus.exhausted : recoveryAction(runner, course)))};
+  }
+
+  function clearRetry() {
+    if (retry) onRecovery(false);
+    retry = null;
+  }
+
+  function cancelRecovery() {
+    intent++;
+    clearInterval(monitor);
+    monitor = null;
+    tracking = null;
+    clearRetry();
+  }
+
+  function trackRecovery(selected) {
+    tracking = {selected};
+    monitor = setInterval(() => { void checkRecovery().catch(() => {}); }, 1000);
+    monitor.unref?.();
+  }
+
+  async function checkRecovery() {
+    if (!tracking || busy || checking) return;
+    const session = tracking;
+    checking = true;
+    try {
+      const observed = await observe();
+      if (tracking !== session || busy) return;
+      const {runner, video, course} = observed;
+      const mode = modeFor(runner, video, course);
+      if (course.selected !== session.selected || course.phase === 'complete' ||
+          (!course.pendingStart && ['paused','stopped','completed'].includes(runner?.state))) {
+        cancelRecovery();
+        return;
+      }
+      const action = recoveryAction(runner, course);
+      if (!action) {
+        // Preparation and an in-flight model request do not reset the budget.
+        if (retry && mode === 'playing' && !video?.paused && !video?.ended) {
+          const position = video?.currentTime;
+          const resource = ['live','reading'].includes(runner?.jobType);
+          if (retry.playingSince !== undefined && (resource || position > retry.playingSince)) clearRetry();
+          else if (retry.playingSince === undefined) retry.playingSince = position ?? 0;
+        } else if (!['preparing','working'].includes(mode) && course.phase !== 'opening' && mode !== 'paused') {
+          clearRetry();
+        }
+        return;
+      }
+      const chapter = runner?.chapterKey || '';
+      if (retry?.chapter && chapter && retry.chapter !== chapter) clearRetry();
+      retry ??= {chapter, reason:'', attempts:0, nextAt:0, running:false, exhausted:false};
+      retry.chapter ||= chapter;
+      retry.reason = failureReason(runner, course);
+      retry.running = false;
+      delete retry.playingSince;
+      if (retry.attempts >= MAX_RETRIES) {
+        if (!retry.exhausted) onRecovery(false);
+        retry.exhausted = true;
+        return;
+      }
+      if (!retry.nextAt) {
+        retry.nextAt = Date.now() + RETRY_DELAY;
+        onRecovery(true);
+      }
+      if (Date.now() < retry.nextAt) return;
+      retry.attempts++;
+      retry.nextAt = Date.now() + RETRY_DELAY;
+      retry.running = true;
+      automatic = exclusive(() => begin(observed, action)).catch(() => null);
+      try { await automatic; }
+      finally { automatic = null; }
+    } finally {
+      checking = false;
+    }
   }
 
   async function halt(action) {
@@ -102,27 +197,21 @@ function createPlaybackController({browser, portal, resources}) {
     finally { busy = false; }
   }
 
-  async function command(action) {
-    if (!['start','resume','pause','stop'].includes(action)) return {ok:false,error:'无效操作'};
-    return exclusive(async () => {
-      if (action === 'pause' || action === 'stop') {
-        await halt(action);
-        return {ok:true};
-      }
-      const {candidates, runner, video, course} = await observe();
-      if (course.verification) return portal.start();
-      if (runner?.state === 'quizWait' && runner.quiz?.manualReview) {
-        return {ok:false,error:runner.quiz.error || '视频弹题需要检查，请打开网页'};
-      }
-      if (runner?.state === 'quizWait' && runner.quiz?.phase === 'suggested') {
-        return {ok:false,error:'视频弹题已识别，请打开网页确认并提交'};
-      }
-      const paused = modeFor(runner, video, course) === 'paused';
-      for (const {frame} of candidates) {
-        const result = await readFrame(frame, `(() => {
+  async function begin({candidates, runner, video, course}, recovery = '') {
+    if (recovery === 'prepare' || course.verification) return portal.start();
+    if (runner?.state === 'quizWait' && runner.quiz?.manualReview) {
+      return {ok:false,error:runner.quiz.error || '视频弹题需要检查，请打开网页'};
+    }
+    if (runner?.state === 'quizWait' && runner.quiz?.phase === 'suggested') {
+      return {ok:false,error:'视频弹题已识别，请打开网页确认并提交'};
+    }
+    const paused = modeFor(runner, video, course) === 'paused';
+    for (const {frame} of recovery ? candidates.slice(0,1) : candidates) {
+      const result = await readFrame(frame, `(() => {
           const r = window.__cxNaturalWatchApp?.runner;
           if (!r) return null;
           const s = r.snapshot();
+          if (${recovery === 'resume'} && (!s.retryable || s.chapterKey !== ${JSON.stringify(runner?.chapterKey)})) return null;
           if (s.running && s.state === 'playing') {
             if (!${paused}) return {ok:true,alreadyRunning:true};
             if (r.pause() === false) return {ok:false};
@@ -132,19 +221,45 @@ function createPlaybackController({browser, portal, resources}) {
             ? 'resume' : 'start';
           return {ok:r[method]() !== false};
         })()`,true);
-        if (result) return result.ok ? result : {ok:false,error:'当前任务状态不允许启动，先查看异常提示'};
+      if (result) return result.ok ? result : {ok:false,error:'当前任务状态不允许启动，先查看异常提示'};
+    }
+    return recovery ? {ok:false} : portal.start();
+  }
+
+  async function command(action, {fromCatalog = false} = {}) {
+    if (!['start','resume','pause','stop'].includes(action)) return {ok:false,error:'无效操作'};
+    const stopping = action === 'pause' || action === 'stop';
+    if (stopping) {
+      cancelRecovery();
+      if (automatic) await automatic;
+    }
+    return exclusive(async () => {
+      if (stopping) {
+        await halt(action);
+        return {ok:true};
       }
-      return portal.start();
+      const wasTracking = !!tracking;
+      cancelRecovery();
+      const stamp = intent;
+      const observed = fromCatalog ? {course:portal.status()} : await observe();
+      if (intent !== stamp) return {ok:false,error:'已取消'};
+      const result = fromCatalog ? await portal.start() : await begin(observed);
+      if (intent === stamp && (result?.ok || wasTracking) && observed.course.selected) {
+        trackRecovery(observed.course.selected);
+      }
+      return result;
     });
   }
 
-  function switchPage(open) {
+  async function switchPage(open) {
+    cancelRecovery();
+    if (automatic) await automatic;
     return exclusive(async () => {
       await halt('stop');
       return open();
     });
   }
 
-  return {status, command, switchPage};
+  return {status, command, switchPage, cancelRecovery};
 }
 module.exports={createPlaybackController};

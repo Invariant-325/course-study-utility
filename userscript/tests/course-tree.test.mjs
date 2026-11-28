@@ -320,3 +320,27 @@ test('enumerateDetail 显式返回 inaccessible 列表（不静默丢弃）', ()
   assert.equal(detail.stats.jobCount, 1);
   assert.equal(detail.stats.unfinished, 1);
 });
+
+test('章节标题保留作者编号，避免把目录编号再次加在标题前', () => {
+  const {exports,document,window}=env('<div id="coursetree"><div class="posCatalog_select"><span class="posCatalog_name" title="1.1 新中国的成立">2.1 1.1 新中国的成立</span></div></div>');
+  try {
+    assert.equal(exports.CourseTree.chapterName(document.querySelector('.posCatalog_select')),'1.1 新中国的成立');
+  } finally {window.close();}
+});
+
+test('同名章节用平台 ID 区分，目录进度和推进使用同一批条目', () => {
+  const make = (id, active = false) => '<div id="cur'+id+'" class="posCatalog_select'+(active?' posCatalog_active':'')+'" data-pending="1"><a class="posCatalog_name">章节测验</a></div>';
+  const {exports,document,window}=env('<div id="coursetree">'+make(201,true)+make(201)+make(202)+'</div>');
+  const tree = exports.CourseTree;
+  let click = '';
+  document.addEventListener('click',e=>{click=e.target.parentElement.id;e.preventDefault()});
+  try {
+    assert.equal(tree.activeCatalogIdentity(),'knowledge-201');
+    const data = tree.readCatalogSnapshot();
+    assert.deepEqual(Array.from(data.items,item=>item.key),['knowledge-201','knowledge-202']);
+    assert.equal(data.progress.total,2);
+    assert.equal(data.activeChapterId,'201');
+    assert.equal(tree.clickNextCatalogItem().ok,true);
+    assert.equal(click,'cur202');
+  } finally {window.close();}
+});
