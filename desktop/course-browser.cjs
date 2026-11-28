@@ -73,6 +73,10 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
   }
   async function afterLoad(page) {
     const wc = page.webContents;
+    wc.on('console-message', (_event, _level, message) => {
+      const eventCode = /^CX_PLAYBACK (media-deferred|recovering|background-pause|buffering-pause)$/.exec(typeof message === 'string' ? message : _level?.message)?.[1];
+      if (eventCode && isAllowedNavigationUrl(wc.getURL())) log('[playback] ' + eventCode);
+    });
     if (wc.isDestroyed()) return;
     const state = states.get(page);
     state.error = '';

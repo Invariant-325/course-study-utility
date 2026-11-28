@@ -342,3 +342,48 @@ test('回归#2：暂停后观察窗口内出现题目则进入 quizWait，不自
   Runner.stop();
   window.close();
 });
+
+test('桌面自动播放在页面后台被暂停时尝试恢复', async () => {
+  const { exports, window } = env(jobHtml('unfinished'));
+  const { Runner, Config } = exports;
+  window.__cxHost = {};
+  Object.defineProperty(window.document, 'visibilityState', {get:()=> 'hidden', configurable:true});
+  Config.set('pauseObserveMs', 20);
+  const media = installVideo(window.document.querySelector('.ans-job'));
+  let plays = 0;
+  const originalPlay = media.video.play;
+  media.video.play = () => { plays++; return originalPlay(); };
+  try {
+    assert(Runner.start());
+    assert(await waitForState(Runner,'playing'));
+    media.firePause();
+    for (let i=0;i<100 && plays<2;i++) await sleep(20);
+    assert.equal(plays,2);
+    assert.equal(media.state.paused,false);
+    assert.equal(Runner.state(),'playing');
+    assert(Runner.pause());
+    await sleep(800);
+    assert.equal(plays,2);
+    assert.equal(Runner.state(),'paused');
+  } finally { Runner.stop(); window.close(); }
+});
+
+test('桌面模式将未获平台确认的媒体留作待确认并尝试下一节', async () => {
+  const { exports, window } = env(jobHtml('unfinished'));
+  const { Runner, Config, CourseTree } = exports;
+  window.__cxHost = {};
+  Config.set('settleTimeoutMs', 60);
+  const media = installVideo(window.document.querySelector('.ans-job'));
+  let advanced = 0;
+  CourseTree.clickNextCatalogItem = () => { advanced++; return {ok:false,reason:'all-complete'}; };
+  try {
+    assert(Runner.start());
+    assert(await waitForState(Runner,'playing'));
+    media.fireEnded();
+    for (let i=0;i<100 && !advanced;i++) await sleep(20);
+    assert.equal(advanced,1);
+    assert.equal(Runner.snapshot().pendingCount,1);
+    assert.equal(Runner.snapshot().confirmedCount,0);
+    assert.notEqual(Runner.state(),'completed');
+  } finally { Runner.stop(); window.close(); }
+});

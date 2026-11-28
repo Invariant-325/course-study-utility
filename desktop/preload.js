@@ -20,6 +20,8 @@ if (isAppUi) {
   contextBridge.exposeInMainWorld('__cxApp', {
     windowControl: (action) => ipcRenderer.invoke('window:control', action),
     onCourseChanged:callback=>{const listener=()=>callback();ipcRenderer.on('course:changed',listener);return()=>ipcRenderer.removeListener('course:changed',listener)},
+    startCourseBatch: () => ipcRenderer.invoke('courses:batchStart'),
+    onCourseBatchChanged: cb => ipcRenderer.on('courses:batchChanged', (_event,result) => cb(result)),
     coursesList: () => ipcRenderer.invoke('courses:list'),
     coursesRefresh: () => ipcRenderer.invoke('courses:refresh'),
     courseOpen: id => ipcRenderer.invoke('courses:open', id),

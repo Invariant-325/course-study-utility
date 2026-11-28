@@ -798,8 +798,9 @@ function readChapterProgress(node) {
   const ratio=value.match(/(?:已完成任务点|已完成|任务点)\s*[:：]?\s*(\d+)\s*[/／]\s*(\d+)/);
   if(ratio&&Number(ratio[1])<=Number(ratio[2])){completed=Number(ratio[1]);total=Number(ratio[2]);if(pending===null)pending=total-completed;}
  }
- const statuses=[...(node?.querySelectorAll('.catalog_points,.chapter_points,.chapter-status,.catalog_state,.chapter-state,[data-pending],[aria-label],[title]')||[])];
- if(pending===null){const numeric=statuses.find(e=>e.matches('.catalog_points,.chapter_points')&&/^\d+$/.test(norm(e.textContent)));if(numeric)pending=Number(norm(numeric.textContent));}
+ const numericBadge='.catalog_points,.chapter_points,.catalog_points_yi,.catalog_points_yi .orangeNew';
+ const statuses=[...(node?.querySelectorAll(numericBadge+',.chapter-status,.catalog_state,.chapter-state,[data-pending],[aria-label],[title]')||[])];
+ if(pending===null){const numeric=statuses.find(e=>e.matches(numericBadge)&&/^\d+$/.test(norm(e.textContent)));if(numeric)pending=Number(norm(numeric.textContent));}
  const completeMarker=marked.some(e=>e.matches?.('.icon_Completed,.catalog_points_done,.catalog_finish,.chapter-complete,.icon-complete,.icon_completed'))||[...hints,...statuses.map(e=>norm(e.textContent))].some(s=>/^(?:已完成(?:任务点)?|全部完成|任务点已完成)$/.test(s));
  if(completeMarker&&pending===null)pending=0;
  const kindDone=kind=>{for(const value of values){const m=value.match(kind==='video'?/(?:课程视频|视频)(?:任务)?\s*[:：]?\s*(未完成|待完成|已完成)/:/(?:章节测验|章节习题|习题|测验)(?:任务)?\s*[:：]?\s*(未完成|待完成|已完成)/);if(m)return m[1]==='已完成';}return null;};
@@ -845,7 +846,14 @@ async function readPlatformHtml(response){
 const CourseTree = (function () {
   let freshCatalog={url:'',at:0,counts:new Map(),summary:null},refreshing=null,lastAttempt={url:'',at:0};
   const visitedCatalog=new Set();
-  function chapterName(el){return Dom.textOf(queryFirst(el,SEL.catalogNameNode)||el,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();}
+  function chapterName(el) {
+    const label = queryFirst(el, SEL.catalogNameNode);
+    const title = label?.getAttribute('title');
+    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) return title.trim();
+    const copy = (label || el).cloneNode(true);
+    for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
+    return Dom.textOf(copy,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();
+  }
   function resetTraversal(){visitedCatalog.clear();}
   async function refreshCatalog(force){
     if(typeof window.fetch!=='function'||typeof window.DOMParser!=='function')return {ok:false,reason:'unavailable'};
@@ -1393,7 +1401,7 @@ const CourseTree = (function () {
     return result;
   }
 
-  function clickNextCatalogItem() {
+  function clickNextCatalogItem({inspectUnknown = false} = {}) {
     const catalog = catalogEntries();
     if (!catalog.items.length) return { ok: false, reason: 'no-catalog' };
 
@@ -1410,7 +1418,9 @@ const CourseTree = (function () {
     const strategy=typeof Config==='undefined'?'sequential':Config.get('studyStrategy');
     const order=strategy==='auto'||strategy==='quiz-first'||strategy==='quiz-only'
       ? catalog.items.map((_,i)=>i) : [...catalog.items.keys()].slice(activeIndex+1).concat([...catalog.items.keys()].slice(0,activeIndex));
-    const nextIndex=order.find(i=>i!==activeIndex&&!visitedCatalog.has(chapterName(catalog.items[i]))&&readCatalogPending(catalog.items[i])>0);
+    const unvisited=order.filter(i=>i!==activeIndex&&!visitedCatalog.has(chapterName(catalog.items[i])));
+    let nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])>0);
+    if(nextIndex===undefined&&inspectUnknown)nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])===null);
     const next=nextIndex===undefined?null:catalog.items[nextIndex];
     if(!next)return {ok:false,reason:catalog.items.some(el=>readCatalogPending(el)===null&&!visitedCatalog.has(chapterName(el)))?'unverified-catalog':'all-complete'};
 
@@ -1470,7 +1480,7 @@ const CourseTree = (function () {
 
   return {
     activeCatalogKey(){const active=catalogEntries().items.find(isActiveItem);return active?chapterName(active):'';},
-    refreshCatalog,resetTraversal,currentCatalogComplete,selectFirstIncomplete,
+    refreshCatalog,resetTraversal,currentCatalogComplete,selectFirstIncomplete,chapterName,
     enumerate,
     enumerateDetail,
     signatureOf,
@@ -2682,6 +2692,8 @@ const Runner = (function () {
     pendingConfirm: new Set(), // 用户跳过、待人工确认的 stableKey
     lastError: '',
     resumeAttempts: 0,
+    recoverySince: 0,
+    lastRecoveryAt: 0,
     playRejectCount: 0,
     advanceGuard: 0,
     advancePending: false,
@@ -2835,7 +2847,8 @@ const Runner = (function () {
     if (!doc) return;
 
     R.intentDoc = doc;
-    R.intentHandler = function () {
+    R.intentHandler = function (event) {
+      if (!event.isTrusted) return;
       R.lastUserIntentAt = Date.now();
       R.userIntentUntil = R.lastUserIntentAt + 3000;
     };
@@ -2910,6 +2923,53 @@ const Runner = (function () {
     return CourseTree.readJobState(job.container).state === 'finished';
   }
 
+  function unattendedPlayback() {
+    return !!window.__cxHost && Config.get('studyStrategy') !== 'quiz-only';
+  }
+
+  function deferMedia(token, reason) {
+    if (isStale(token)) return;
+    const job = R.currentJob;
+    const key = job?.stableKey || job?.id;
+    if (!unattendedPlayback() || !key) { block(reason); return; }
+    const media = VideoCtl.current();
+    const nextToken = ++R.runToken;
+    stopAll();
+    if (media && !media.paused) media.pause();
+    stopHostStudy('stop');
+    R.pendingConfirm.add(key);
+    Config.savePending(R.pendingConfirm);
+    Log.warn('保留为未确认，继续其他任务：' + reason);
+    console.info('CX_PLAYBACK media-deferred');
+    if (sm.state() === 'playing') sm.go('settling', 'media-deferred');
+    goAdvance(nextToken, true);
+  }
+
+  function recoverMedia(token) {
+    if (R.resumeTimer || isStale(token) || sm.state() !== 'playing') return;
+    const max = Number(Config.get('maxResumeAttempts')) || 3;
+    if (R.resumeAttempts >= max) {
+      deferMedia(token, '播放器多次恢复失败');
+      return;
+    }
+    const video = VideoCtl.current();
+    if (!video || video.ended) return;
+    R.resumeAttempts++;
+    R.lastRecoveryAt = Date.now();
+    console.info('CX_PLAYBACK recovering');
+    R.resumeTimer = setTimeout(async () => {
+      try {
+        if (isStale(token) || sm.state() !== 'playing' || VideoCtl.current() !== video || video.ended) return;
+        if (PauseClassifier.detectQuizRoot()) { classifyAndHandlePause(token); return; }
+        if (!video.paused) return;
+        const result = await VideoCtl.play(video);
+        if (!result.ok && !isStale(token)) Log.warn('播放器恢复失败：' + result.reason);
+      } finally {
+        R.resumeTimer = null;
+      }
+    }, 700 * R.resumeAttempts);
+  }
+
   // ---------------- 停滞监测（P0-5）----------------
   function startWatchdog(token) {
     stopWatchdog();
@@ -2924,6 +2984,16 @@ const Runner = (function () {
       const info = VideoCtl.info();
       if (!info) return;
 
+      if (unattendedPlayback() && info.paused && !info.ended) {
+        R.recoverySince ||= Date.now();
+        if (Date.now() - R.recoverySince >= stallTimeoutMs) {
+          deferMedia(token, '播放器暂停后长时间未恢复');
+        } else if (info.readyState >= 3) {
+          classifyAndHandlePause(token);
+        }
+        return;
+      }
+      if (!info.paused) R.recoverySince = 0;
       // 暂停/结束不归停滞管，重置基准
       if (info.paused || info.ended) {
         lastChangeAt = Date.now();
@@ -2932,6 +3002,10 @@ const Runner = (function () {
       }
 
       if (Math.abs(info.currentTime - lastPosition) > 0.5) {
+        if (R.lastRecoveryAt && Date.now() - R.lastRecoveryAt >= 30000) {
+          R.resumeAttempts = 0;
+          R.lastRecoveryAt = 0;
+        }
         lastPosition = info.currentTime;
         lastChangeAt = Date.now();
         loadingSince = 0;
@@ -2944,6 +3018,10 @@ const Runner = (function () {
       const loading = info.readyState < 3 || info.networkState === 2;
       if (loading) {
         if (!loadingSince) loadingSince = Date.now();
+        if (unattendedPlayback() && Date.now() - loadingSince >= stallTimeoutMs * 2) {
+          deferMedia(token, '播放器持续缓冲且没有进度');
+          return;
+        }
         if (stalledMs >= stallTimeoutMs) {
           Log.warn(
             '播放位置 ' +
@@ -2961,7 +3039,7 @@ const Runner = (function () {
 
       loadingSince = 0;
       if (stalledMs >= stallTimeoutMs) {
-        block(
+        deferMedia(token,
           '播放进度已 ' +
             Math.round(stalledMs / 1000) +
             ' 秒无变化（未暂停、未结束、非加载中），判定为停滞，需要人工确认'
@@ -2977,16 +3055,33 @@ const Runner = (function () {
     if(!window.__cxHost?.studyTask){enterNeedsReview('直播回放和阅读需要桌面应用支持，请在网页打开任务');return;}
     VideoCtl.detach();
     const chapter=CourseTree.activeCatalogKey?.()||'';
-    const opened=await window.__cxHost.studyTask({action:'open',kind:job.type,chapter});
-    if(isStale(token))return;if(!opened?.ok){enterNeedsReview(opened?.error||'未能打开课程任务');return;}
+    const opened=await window.__cxHost.studyTask({action:'open',kind:job.type,chapter}).catch(()=>null);
+    if(isStale(token))return;if(!opened?.ok){deferMedia(token,'未能打开直播或阅读任务');return;}
     sm.go('playing','study-resource-opened');publish();
+    let lastPosition = -1, lastProgressAt = Date.now(), replayAttempts = 0;
     while(!isStale(token)&&R.running){
-      const status=await window.__cxHost.studyTask({action:'status',chapter});if(isStale(token))return;
-      if(!status?.ok||!status.active){enterNeedsReview(status?.error||'课程任务已关闭');return;}
+      const status=await window.__cxHost.studyTask({action:'status',chapter}).catch(()=>null);if(isStale(token))return;
+      if(!status?.ok||!status.active){deferMedia(token,'直播或阅读页面已关闭');return;}
       if(status.paused){pause();R.awaitingReason=status.reason||'已暂停，点击继续恢复';publish();return;}
       await CourseTree.refreshCatalog?.();if(isStale(token))return;
       if((CourseTree.currentCatalogComplete?.()||(job.container?.isConnected&&CourseTree.readJobState(job.container).state==='finished'))&&(job.type==='reading'||Config.get('advanceOnPlatformComplete')!==false||status.mediaEnded)){
         await window.__cxHost.studyTask({action:'finish',chapter});if(isStale(token))return;R.confirmedCount++;sm.go('settling','platform-confirmed');await advance(token);return;
+      }
+      const position = status.media?.currentTime;
+      if (Number.isFinite(position) && position > lastPosition) {
+        lastPosition = position;
+        lastProgressAt = Date.now();
+        replayAttempts = 0;
+      }
+      if (job.type === 'live' && status.media?.paused && !status.mediaEnded && replayAttempts < 3) {
+        replayAttempts++;
+        await window.__cxHost.studyTask({action:'resumeReplay',chapter}).catch(()=>null);
+        if (isStale(token)) return;
+      }
+      const limit = job.type === 'reading' ? 180000 : 90000;
+      if (unattendedPlayback() && Date.now() - lastProgressAt >= limit) {
+        deferMedia(token, '直播或阅读长时间未更新进度');
+        return;
       }
       await Dom.waitTimeout(5000);
     }
@@ -3013,7 +3108,7 @@ const Runner = (function () {
     }
     if (isStale(token)) return;
     if (!video) {
-      block('任务点内未找到可播放的 video：' + job.title);
+      deferMedia(token, '任务点内未找到播放器');
       return;
     }
 
@@ -3025,11 +3120,12 @@ const Runner = (function () {
         onPause(token);
       },
       onPlaying: function () {
-        R.resumeAttempts = 0;
+        if (!unattendedPlayback()) R.resumeAttempts = 0;
         publish();
       },
       onError: function (v, error) {
-        onMediaError(error);
+        if (unattendedPlayback()) deferMedia(token, '播放器报错，无法继续此视频');
+        else onMediaError(error);
       },
       onLoaded: function () {
         publish();
@@ -3047,7 +3143,7 @@ const Runner = (function () {
       R.playRejectCount++;
       const maxReject = Number(Config.get('maxPlayReject')) || 3;
       if (R.playRejectCount > maxReject) {
-        block('浏览器拒绝自动播放（' + result.reason + '）。请在页面上手动点击一次，再按"继续"');
+        deferMedia(token, '浏览器多次拒绝自动播放');
         return;
       }
       Log.warn('播放被拒绝（' + result.reason + '），2 秒后重试');
@@ -3058,6 +3154,8 @@ const Runner = (function () {
 
     R.playRejectCount = 0;
     R.resumeAttempts = 0;
+    R.recoverySince = 0;
+    R.lastRecoveryAt = 0;
     if (!opts.continued) R.playedCount++;
     Config.saveCursor({ jobKey: job.stableKey || job.id, jobTitle: job.title });
     if (sm.state() !== 'playing') sm.go('playing', 'play-started');
@@ -3119,7 +3217,7 @@ const Runner = (function () {
         goAdvance(token);
         return;
       }
-      // 关键修正：不再用播放进度冒充平台确认
+      if (unattendedPlayback()) { deferMedia(token, '视频已播完但平台尚未确认'); return; }
       enterAwaitingConfirm(token, job, timeoutMs);
     }, timeoutMs);
   }
@@ -3142,7 +3240,7 @@ const Runner = (function () {
     publish();
   }
 
-  function goAdvance(token) {
+  function goAdvance(token, deferred = false) {
     if (isStale(token)) return;
     if (R.advancePending) return;
     R.advancePending = true;
@@ -3150,7 +3248,7 @@ const Runner = (function () {
       R.advancePending = false;
       R.advanceTimer = null;
       if (isStale(token)) return;
-      await advance(token);
+      await advance(token, false, deferred);
     }, 1000);
   }
 
@@ -3318,11 +3416,13 @@ const Runner = (function () {
   }
 
   // ---------------- 推进 ----------------
-  async function advance(token, continuePastUnclassified = false) {
+  async function advance(token, continuePastUnclassified = false, deferred = false) {
     if (isStale(token)) return;
     R.advanceGuard++;
-    if (R.advanceGuard > 200) {
-      block('单次运行切换次数已达上限（200），已停止以避免循环');
+    const chapterCount = CourseTree.catalogEntries?.().items.length || 0;
+    const limit = Math.max(200, chapterCount * 4);
+    if (R.advanceGuard > limit) {
+      block('单次运行切换次数已达上限，已停止以避免循环');
       return;
     }
     if (sm.state() !== 'advancing') sm.go('advancing', 'advance');
@@ -3364,7 +3464,7 @@ const Runner = (function () {
       const quizKnown=gate==='entry-unavailable'||tabs.quiz||unfinishedQuiz;
       const mediaPending=jobs.some(j=>['video','live','reading'].includes(j.type)&&j.state!=='finished');
       const canAdvance=active&&!quizKnown&&(onlyFinishedMedia&&tabs.video===true||continuePastUnclassified&&!mediaPending);
-      if(active?.pending!==0&&!canAdvance){
+      if(active?.pending!==0&&!canAdvance&&!deferred){
         if(Config.get('quizGateEnabled')===false&&unfinishedQuiz)enterQuizManual('本章习题未完成，自动做题已关闭。开启自动做题，或选择章节后点击做题并提交。');
         else if(quizKnown)enterNeedsReview('检测到本章习题，但未能打开。可以在课程网页打开习题后继续。');
         else if(!active||mediaPending)enterNeedsReview('当前章节或视频状态尚未确认。点击继续重新检查本章。');
@@ -3373,7 +3473,7 @@ const Runner = (function () {
       }
     }
     // 2) 切换下一节
-    let outcome = CourseTree.clickNextCatalogItem();
+    let outcome = CourseTree.clickNextCatalogItem({inspectUnknown:unattendedPlayback()});
     Log.info('目录切换：' + (outcome.ok ? '成功（' + (outcome.title || '') + '）' : '失败（' + outcome.reason + '）'));
     if (!outcome.ok && outcome.reason==='unverified-catalog') {enterNeedsReview('章节进度尚未核实，已停止自动推进');return;}
     if (!outcome.ok && outcome.reason!=='all-complete') {
@@ -3517,7 +3617,7 @@ const Runner = (function () {
 
   function classifyAndHandlePause(token) {
     const video = VideoCtl.current();
-    if (!video) return;
+    if (!video || (!video.paused && !video.ended)) return;
 
     const verdict = PauseClassifier.classify({
       video: video,
@@ -3552,6 +3652,8 @@ const Runner = (function () {
     }
 
     if (verdict.reason === 'background') {
+      console.info('CX_PLAYBACK background-pause');
+      if (unattendedPlayback()) { recoverMedia(token); return; }
       stopWatchdog();
       sm.go('paused', 'background-pause');
       Log.warn('页面已切到后台/失焦，平台暂停了播放。回到前台后点面板「继续」（脚本不会自动恢复）');
@@ -3560,10 +3662,13 @@ const Runner = (function () {
     }
 
     if (verdict.reason === 'loading') {
+      console.info('CX_PLAYBACK buffering-pause');
       Log.info('视频缓冲/加载中，等待恢复，不做干预');
       publish();
       return;
     }
+
+    if (unattendedPlayback()) { recoverMedia(token); return; }
 
     // unexpected：有限恢复
     R.resumeAttempts++;

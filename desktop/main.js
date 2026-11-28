@@ -585,7 +585,27 @@ async function askVision(payload) {
 // ---------------------------------------------------------------- IPC
 function registerIpc() {
   ipcMain.handle('playback:status',async()=>{const value=playbackController?await playbackController.status():{ok:false};sleepGuard.set('playback',['playing','preparing','working'].includes(value.mode));return value;});
-  ipcMain.handle('playback:command',async(_e,action)=>{if(action==='pause'||action==='stop')await manualQuiz?.cancel();else if(manualQuiz?.status().busy)return {ok:false,error:'正在做本章习题，暂停后再开始学习'};return playbackController?playbackController.command(action):{ok:false,error:'页面尚未就绪'};});
+  const batch = require('./course-batch.cjs').createCourseBatch({
+    open: id => coursePortal.open(id),
+    start: () => coursePortal.start(),
+    stop: () => playbackController.command('stop'),
+    status: async () => ({portal:coursePortal.status(),playback:await playbackController.status()}),
+    notify: result => { if(win&&!win.isDestroyed())win.webContents.send('courses:batchChanged',result || {}); },
+    log: reason => bootLog('[playback-batch] '+reason),
+  });
+  const batchTimer = setInterval(() => { void batch.tick(); }, 1800);
+  batchTimer.unref();
+  app.on('before-quit',()=>{clearInterval(batchTimer);batch.cancel();});
+  ipcMain.handle('courses:batchStart',async()=>{
+    if(manualQuiz?.status().busy)return {ok:false,error:'已有习题正在处理'};
+    const observed=await playbackController.status();
+    if(observed.busy||['playing','working','preparing'].includes(observed.mode))return {ok:false,error:'请先结束当前学习'};
+    const list=await coursePortal.list();
+    const account=await progressNamespace();
+    const cache=store.courseProgressByAccount?.[account]||{};
+    return batch.startAll(list.courses.filter(c=>cache[c.id]?.learningContent!=='none').map(c=>c.id));
+  });
+  ipcMain.handle('playback:command',async(_e,action)=>{if(action==='pause'||action==='stop'){batch.cancel();await manualQuiz?.cancel();}else if(manualQuiz?.status().busy)return {ok:false,error:'正在做本章习题，暂停后再开始学习'};return playbackController?playbackController.command(action):{ok:false,error:'页面尚未就绪'};});
   ipcMain.handle('study:resource',async(event,request)=>{if(event.sender!==(browser?.studyView||browser?.view)?.webContents||!isPlatformUrl(event.senderFrame?.url))return {ok:false,error:'不支持的任务来源'};return studyResources?studyResources.invoke(request):{ok:false,error:'任务接口未就绪'};});
   ipcMain.handle('quiz:capture',async(event,request)=>{if(event.sender!==browser?.view?.webContents||!isPlatformUrl(event.senderFrame?.url))return {ok:false,reason:'不支持的截图来源'};return questionCapture?questionCapture.capture(request):{ok:false,reason:'截图接口未就绪'};});
   ipcMain.handle('quiz:chapter',async(event,request)=>{if(event.sender!==browser?.view?.webContents||!isPlatformUrl(event.senderFrame?.url))return {ok:false,error:'不支持的来源'};return chapterQuizBridge?chapterQuizBridge.invoke(request):{ok:false};});
@@ -611,16 +631,16 @@ function registerIpc() {
   const progressNamespace=async()=>{const cookies=await browser?.view?.webContents.session.cookies.get({name:'_uid'});const id=cookies?.[0]?.value;return id?require('node:crypto').createHash('sha256').update(id).digest('hex'):null};
   const scanner=require('./course-scanner.cjs').createCourseScanner({BrowserWindow,getSession:()=>browser.view.webContents.session,onResult:async(c,value,reason)=>{if(value==='unknown'||await progressNamespace()!==c.account)return;store.courseProgressByAccount ||= {};const cache=store.courseProgressByAccount[c.account] ||= {};const saved=cache[c.id] ||= {chapters:{}};saved.learningContent=value;saved.contentReason=reason;saved.contentCheckedAt=Date.now();saveStore();}});
   app.on('before-quit',()=>scanner.close());
-  ipcMain.handle('courses:list', async () => {const result=coursePortal?await coursePortal.list():{ok:true,courses:[],state:{phase:'loading'}};const key=await progressNamespace();const cache=key?store.courseProgressByAccount?.[key]||{}:{};if(key)scanner.enqueue(coursePortal.scanCandidates().map(c=>({...c,account:key})));result.courses=result.courses.map(c=>({...c,progress:cache[c.id]||null}));return result;});
+  ipcMain.handle('courses:list', async () => {const result=coursePortal?await coursePortal.list():{ok:true,courses:[],state:{phase:'loading'}};const key=await progressNamespace();const cache=key?store.courseProgressByAccount?.[key]||{}:{};if(key)scanner.enqueue(coursePortal.scanCandidates().map(c=>({...c,account:key})));result.batch=batch.snapshot();result.courses=result.courses.map(c=>({...c,progress:cache[c.id]||null}));return result;});
   ipcMain.handle('courses:refresh', async() => {if(manualQuiz?.status().busy)await manualQuiz.cancel();return coursePortal?coursePortal.refresh():{ok:false};});
-  ipcMain.handle('courses:open', async(_e,id) => {if(manualQuiz?.status().busy)await manualQuiz.cancel();await studyResources?.stop();return coursePortal?coursePortal.open(id):{ok:false};});
-  ipcMain.handle('course:openChapter', async(_e,chapter) => {if(manualQuiz?.status().busy)await manualQuiz.cancel();await studyResources?.stop();return coursePortal?coursePortal.openChapter(chapter):{ok:false};});
+  ipcMain.handle('courses:open', async(_e,id) => {batch.cancel();if(manualQuiz?.status().busy)await manualQuiz.cancel();await studyResources?.stop();return coursePortal?coursePortal.open(id):{ok:false};});
+  ipcMain.handle('course:openChapter', async(_e,chapter) => {batch.cancel();if(manualQuiz?.status().busy)await manualQuiz.cancel();await studyResources?.stop();return coursePortal?coursePortal.openChapter(chapter):{ok:false};});
   ipcMain.on('course:domChanged',event=>{if(event.sender===(browser?.studyView||browser?.view)?.webContents&&isPlatformUrl(event.senderFrame?.url))notifyCourseChanged();});
   ipcMain.handle('course:refreshProgress',()=>coursePortal?coursePortal.refreshProgress():{ok:false});
 
   ipcMain.handle('courses:status', () => coursePortal ? coursePortal.status() : {phase:'loading'});
   ipcMain.handle('courses:start', () => coursePortal ? coursePortal.start() : {ok:false});
-  ipcMain.handle('courses:cancel', () => {coursePortal?.cancelStart();return {ok:true};});
+  ipcMain.handle('courses:cancel', () => {batch.cancel();coursePortal?.cancelStart();return {ok:true};});
   ipcMain.handle('window:control', (_event, action) => {
     if (!win || win.isDestroyed()) return { ok: false, error: 'NO_WINDOW' };
     if (action === 'minimize') win.minimize();
@@ -886,6 +906,7 @@ function registerIpc() {
   ipcMain.handle('course:overview', async () => {
     const view = browser && (browser.studyView||browser.view);
     if (!view || !view.webContents || view.webContents.isDestroyed()) return { ok: false, reason: 'no-view' };
+    const selectedCourseId = coursePortal?.status().selected;
     const code = `(function(){
       var a = window.__cxNaturalWatchApp;
       if (!a || !a.tree) return { ok: false, reason: 'not-mounted' };
@@ -900,7 +921,7 @@ function registerIpc() {
         var cleanChapter = ${cleanChapterTitle.toString()};
         var items = (cat.items || []).map(function (el) {
           var label=el.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,span[title]');
-          var title=cleanChapter(label?.textContent||label?.getAttribute('title')||el.textContent||'');
+          var title=cleanChapter(a.tree.chapterName?.(el)||label?.textContent||el.textContent||'');
           var progress=a.tree.readCatalogState?.(el)||{pending:a.tree.readCatalogPending(el)};
           return {title,...progress};
         });
@@ -917,10 +938,10 @@ function registerIpc() {
         if(value?.ok&&value.items?.length){data=value;break;}
       }
       const landing=await coursePortal.overview();
-      const known=value=>(value?.items||[]).filter(i=>i.pending!==null&&i.pending!==undefined).length;
-      if(!data||known(landing)>known(data))data=landing;
-      const id=coursePortal?.status().selected,key=await progressNamespace();
-      if(data.ok&&id&&key){
+      data=require('./page-catalog.cjs').mergeCatalogProgress(data,landing);
+      const id=selectedCourseId,key=await progressNamespace();
+      if(id!==coursePortal?.status().selected||view!==(browser.studyView||browser.view))return {ok:false,reason:'course-changed'};
+      if(data?.ok&&id&&key){
         store.courseProgressByAccount ||= {};const cache=store.courseProgressByAccount[key] ||= {};const saved=cache[id] ||= {chapters:{}};
         if(data.summary&&Number(data.summary.total)>0&&data.summary.done>=0&&data.summary.done<=data.summary.total)saved.summary={done:Number(data.summary.done),total:Number(data.summary.total)};
         if(!data.summary&&data.items?.length&&data.items.every(i=>i.pending!==null&&i.pending!==undefined))saved.summary={done:data.items.filter(i=>i.pending===0).length,total:data.items.length,unit:'chapters'};

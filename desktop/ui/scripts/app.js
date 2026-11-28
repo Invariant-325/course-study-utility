@@ -388,6 +388,7 @@ function bindAccount() {
       const catalog = await App.coursesList();
       if (catalog && catalog.ok) {
         PROFILE=catalog.profile||PROFILE;renderAccount();
+        if(catalog.batch?.active&&catalog.state?.selected)selectedCourse=catalog.state.selected;
         COURSES = catalog.courses.map(c => ({...c,unit:c.progress?.summary?.unit,total:c.progress?.summary?.total??null,done:c.progress?.summary?.done??0,state:c.id === selectedCourse ? (RUNNER.snap?.state === 'playing' ? 'doing' : 'selected') : 'unknown'}));
         const contentRank=c=>c.progress?.learningContent==='yes'?0:c.progress?.learningContent==='none'?2:1;COURSES.sort((a,b)=>contentRank(a)-contentRank(b));
         const counter = $('#courseCount'); if (counter) counter.textContent = String(COURSES.length);
@@ -898,6 +899,12 @@ function bindAccount() {
           appMenu.dataset.open = 'false';
           tbApp.setAttribute('aria-expanded', 'false');
           if (mi === 'settings') goto('settings');
+          else if (mi === 'batch') {
+            App?.startCourseBatch?.().then(result => {
+              if (result?.ok) goto('workspace');
+              snack(result?.ok ? '已开始依次学习课程' : result?.error || '未能启动连续学习');
+            }).catch(() => snack('未能启动连续学习'));
+          }
           else if (mi === 'tray') windowAction('hide');
           else if (mi === 'check') checkUpdates(false);
           else if (mi === 'about') goto('about');
@@ -1086,6 +1093,12 @@ function bindAccount() {
       .catch(() => {
         /* 已降级 */
       });
+
+    App?.onCourseBatchChanged?.(result => {
+      if (result.loginRequired) snack('登录已失效，重新登录后可启动连续学习');
+      if (result.finished) snack(result.deferred ? `连续学习已结束，${result.deferred} 门课需要检查` : '连续学习已结束');
+      refreshLiveOverview().catch(() => {});
+    });
 
     // 实时日志
     if (App && typeof App.onLog === 'function') {

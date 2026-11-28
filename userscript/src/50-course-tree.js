@@ -13,7 +13,14 @@
 const CourseTree = (function () {
   let freshCatalog={url:'',at:0,counts:new Map(),summary:null},refreshing=null,lastAttempt={url:'',at:0};
   const visitedCatalog=new Set();
-  function chapterName(el){return Dom.textOf(queryFirst(el,SEL.catalogNameNode)||el,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();}
+  function chapterName(el) {
+    const label = queryFirst(el, SEL.catalogNameNode);
+    const title = label?.getAttribute('title');
+    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) return title.trim();
+    const copy = (label || el).cloneNode(true);
+    for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
+    return Dom.textOf(copy,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();
+  }
   function resetTraversal(){visitedCatalog.clear();}
   async function refreshCatalog(force){
     if(typeof window.fetch!=='function'||typeof window.DOMParser!=='function')return {ok:false,reason:'unavailable'};
@@ -561,7 +568,7 @@ const CourseTree = (function () {
     return result;
   }
 
-  function clickNextCatalogItem() {
+  function clickNextCatalogItem({inspectUnknown = false} = {}) {
     const catalog = catalogEntries();
     if (!catalog.items.length) return { ok: false, reason: 'no-catalog' };
 
@@ -578,7 +585,9 @@ const CourseTree = (function () {
     const strategy=typeof Config==='undefined'?'sequential':Config.get('studyStrategy');
     const order=strategy==='auto'||strategy==='quiz-first'||strategy==='quiz-only'
       ? catalog.items.map((_,i)=>i) : [...catalog.items.keys()].slice(activeIndex+1).concat([...catalog.items.keys()].slice(0,activeIndex));
-    const nextIndex=order.find(i=>i!==activeIndex&&!visitedCatalog.has(chapterName(catalog.items[i]))&&readCatalogPending(catalog.items[i])>0);
+    const unvisited=order.filter(i=>i!==activeIndex&&!visitedCatalog.has(chapterName(catalog.items[i])));
+    let nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])>0);
+    if(nextIndex===undefined&&inspectUnknown)nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])===null);
     const next=nextIndex===undefined?null:catalog.items[nextIndex];
     if(!next)return {ok:false,reason:catalog.items.some(el=>readCatalogPending(el)===null&&!visitedCatalog.has(chapterName(el)))?'unverified-catalog':'all-complete'};
 
@@ -638,7 +647,7 @@ const CourseTree = (function () {
 
   return {
     activeCatalogKey(){const active=catalogEntries().items.find(isActiveItem);return active?chapterName(active):'';},
-    refreshCatalog,resetTraversal,currentCatalogComplete,selectFirstIncomplete,
+    refreshCatalog,resetTraversal,currentCatalogComplete,selectFirstIncomplete,chapterName,
     enumerate,
     enumerateDetail,
     signatureOf,

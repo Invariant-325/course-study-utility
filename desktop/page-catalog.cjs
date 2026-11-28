@@ -19,19 +19,20 @@ function inspectCatalog(clean, action = null, doc = document, readProgress = rea
   if(!nodes.length&&/暂无章节|暂无课程内容|还没有章节|暂无目录/.test(doc.body?.textContent||''))return {ok:true,source:'course-page',items:[],jobs:[],emptyCatalog:true};
   const rows = nodes.flatMap((node,index) => {
     const target=clickable(node);
-    if (!target || node.matches('.posCatalog_first,.firstLayer,.chapter-heading,.chapter_head')) return [];
+    if (node.matches('.posCatalog_first,.firstLayer,.chapter-heading,.chapter_head')) return [];
     const label=node.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,.chapter_name,.chapter-name,[title]');
-    let title = text(label) || label?.getAttribute('title') || target.getAttribute('title') || text(node);
+    let title = label?.getAttribute('title') || text(label) || target?.getAttribute('title') || text(node);
     title=clean(title.replace(/^\d+\s+(?=\d+[.．]\d+)/,''));
     if (!title) return [];
     const progress=readProgress(node),pending=progress.pending,done=progress.complete===true;
-    const locked=target.getAttribute('aria-disabled')==='true'||node.matches('.locked,.disabled')||!!node.querySelector('.icon-lock,.chapter-lock');
+    const locked=target?.getAttribute('aria-disabled')==='true'||node.matches('.locked,.disabled')||!!node.querySelector('.icon-lock,.chapter-lock');
     return [{node,target,index,title,...progress,locked}];
   });
   const fresh=window.__cxLandingProgress;
   if(doc===document&&fresh?.url===location.href&&Date.now()-fresh.at<45000){for(const row of rows){const item=fresh.data.items.find(i=>i.title===row.title);if(item&&row.pending!==0&&fresh.baseline?.[row.title]===JSON.stringify(readProgress(row.node))){Object.assign(row,{...item,node:row.node,target:row.target,index:row.index});}}}
   if (action) {
-    const row=action.title ? rows.find(r=>(!action.key||action.key.startsWith('tree-')||'chapter-'+r.index===action.key)&&r.title===action.title) : action.strategy==='auto'?rows.find(r=>!r.locked&&r.complete!==true):rows.find(r=>!r.locked&&r.pending>0)||rows.find(r=>!r.locked&&r.complete!==true);
+    const actionable=rows.filter(row=>row.target);
+    const row=action.title ? actionable.find(r=>(!action.key||action.key.startsWith('tree-')||'chapter-'+r.index===action.key)&&r.title===action.title) : action.strategy==='auto'?rows.find(r=>!r.locked&&r.complete!==true):actionable.find(r=>!r.locked&&r.pending>0)||actionable.find(r=>!r.locked&&r.complete!==true);
     if (!row || row.locked) return {ok:false,reason:rows.length?'no-pending-chapter':'no-catalog'};
     const href=row.target.getAttribute('href')||'';
     if (/^(?:https?:|\/)/i.test(href)) {
@@ -49,4 +50,28 @@ function inspectCatalog(clean, action = null, doc = document, readProgress = rea
 }
 function catalogCode(action) {return '('+inspectCatalog.toString()+')('+cleanChapterTitle.toString()+','+JSON.stringify(action||null)+',document,'+readChapterProgress.toString()+')';}
 function refreshCatalogCode(force=false){return `(async()=>{const previous=window.__cxLandingProgress;if(!${!!force}&&previous?.url===location.href&&Date.now()-previous.at<30000)return {ok:true,cached:true};const url=location.href;const baseline=Object.fromEntries([...document.querySelectorAll('.posCatalog_select,.chapter_item,.chapter-item,.catalog_item,.catalog-item')].map(e=>{const label=e.querySelector('.catalog_name,.posCatalog_name,.chapter-title,[title]');return [(${cleanChapterTitle.toString()})(label?.getAttribute('title')||label?.textContent||e.textContent),JSON.stringify((${readChapterProgress.toString()})(e))]}));try{const res=await fetch((${catalogRequestUrl.toString()})(),{credentials:'include',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)});if(!res.ok||location.href!==url)return{ok:false};const doc=new DOMParser().parseFromString(await (${readPlatformHtml.toString()})(res),'text/html');const data=(${inspectCatalog.toString()})(${cleanChapterTitle.toString()},null,doc,${readChapterProgress.toString()});if(!data.ok||location.href!==url)return{ok:false};window.__cxLandingProgress={url,at:Date.now(),data,baseline};return{ok:true};}catch{return{ok:false};}})()`;}
-module.exports={inspectCatalog,catalogCode,refreshCatalogCode};
+// Prefer the live learning page per field and use the other catalog to fill gaps.
+function mergeCatalogProgress(learning, landing) {
+  if (!learning?.ok) return landing || learning;
+  if (!landing?.ok || !landing.items?.length) return learning;
+
+  const titleOf = item => cleanChapterTitle(item.title);
+  const liveByTitle = new Map(learning.items.map(item => [titleOf(item), item]));
+  const landingByTitle = new Map(landing.items.map(item => [titleOf(item), item]));
+  const primaryOrder = landing.items.length > learning.items.length ? landing.items : learning.items;
+  const secondaryOrder = primaryOrder === landing.items ? learning.items : landing.items;
+  const titles = new Set([...primaryOrder, ...secondaryOrder].map(titleOf));
+  const items = [...titles].map(title => {
+    const live = liveByTitle.get(title);
+    const fallback = landingByTitle.get(title);
+    if (!live || !fallback) return live || fallback;
+    const result = {...live};
+    for (const field of ['pending', 'total', 'completed', 'videoDone', 'quizDone']) {
+      if (result[field] == null && fallback[field] != null) result[field] = fallback[field];
+    }
+    if (result.pending != null) result.complete = result.pending === 0;
+    return result;
+  });
+  return {...learning, items, summary: learning.summary || landing.summary};
+}
+module.exports={inspectCatalog,catalogCode,refreshCatalogCode,mergeCatalogProgress};

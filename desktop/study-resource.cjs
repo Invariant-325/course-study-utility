@@ -17,6 +17,18 @@ function createStudyResourceController({browser,win}){
   stopping=(async()=>{await pause();if(task===current){browser.finishStudyResource(current.parent,current.initialIds);task=null;}return {ok:true,active:false}})();
   try{return await stopping}finally{stopping=null}
  }
+ async function resumeReplay(){
+  const current=task;
+  if(!current||current.kind!=='live'||current.paused)return {ok:false};
+  for(const view of browser.resourceViews(current.parent,current.initialIds,current.target)){
+   for(const frame of frames(view.webContents)){
+    if(task!==current||current.paused)return {ok:false};
+    const resumed=await frame.executeJavaScript('(async()=>{const v=document.querySelector("video");if(!v||v.ended)return false;await v.play();return true})()',true).catch(()=>false);
+    if(resumed)return {ok:task===current&&!current.paused};
+   }
+  }
+  return {ok:false};
+ }
  async function status(){
   const current=task;if(!current)return {ok:true,active:false};
   if(current.parent.webContents.isDestroyed()||await activeChapter(current.parent.webContents)!==current.chapter){if(task===current)await stop();return {ok:false,active:false,error:'当前章节已切换，已停止原任务'}}
@@ -57,6 +69,6 @@ function createStudyResourceController({browser,win}){
    return {ok:true,active:true};
   }finally{busy=false}
  }
- return {status,open,pause,stop,async invoke(request={}){if(!request||typeof request!=='object')return {ok:false,error:'无效任务参数'};if(request.chapter&&task&&cleanChapterTitle(request.chapter)!==task.chapter)return {ok:false,error:'原章节任务已结束'};if(request.action==='open')return open(request);if(request.action==='status')return status();if(request.action==='pause')return pause();if(request.action==='stop'||request.action==='finish')return stop();return {ok:false,error:'无效任务操作'}}};
+ return {status,open,pause,stop,async invoke(request={}){if(!request||typeof request!=='object')return {ok:false,error:'无效任务参数'};if(request.chapter&&task&&cleanChapterTitle(request.chapter)!==task.chapter)return {ok:false,error:'原章节任务已结束'};if(request.action==='open')return open(request);if(request.action==='status')return status();if(request.action==='resumeReplay')return resumeReplay();if(request.action==='pause')return pause();if(request.action==='stop'||request.action==='finish')return stop();return {ok:false,error:'无效任务操作'}}};
 }
 module.exports={createStudyResourceController};
