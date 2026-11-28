@@ -173,7 +173,9 @@ const QuizRunner = (function () {
         parseWaitSince ||= Date.now();
         if (window.__cxHost && Date.now() - parseWaitSince < 4000) return;
         S.phase = PHASE.manual;
-        S.error = '无法可靠识别题目：' + question.reason;
+        const detail = ({'no-options':'未找到可读选项','unknown-type':'无法确认选项类型','no-stem':'题干尚未加载','too-few-options':'选项不完整','empty-option-text':'选项文字尚未加载'})[question.reason] || '题目结构无法识别';
+        S.error = '视频弹题：' + detail;
+        console.info('CX_PLAYBACK quiz-parse-unavailable');
         S.question = null;
         Log.warn(S.error + '，已转人工处理');
         publish();
@@ -214,8 +216,11 @@ const QuizRunner = (function () {
       let result;
       if(nativeVision){
         const questionId='video-quiz:'+question.hash;
-        const image=await window.__cxHost.captureQuestion({questionId});
-        if(!image?.ok)throw new Error(image?.reason||'视频题目截图失败');
+        let image=await window.__cxHost.captureQuestion({questionId});
+        if(!image?.ok && running && token===generation && QuizModel.parse(quizDocument).hash===question.hash){
+          image=await window.__cxHost.captureQuestion({questionId,minWidth:1600});
+        }
+        if(!image?.ok){console.info('CX_PLAYBACK quiz-capture-unavailable');throw new Error(image?.reason||'视频题目截图失败');}
         if (!running || token !== generation || QuizModel.parse(quizDocument).hash !== question.hash) return;
         const response=await QuizVision.ask(image.dataUrl,questionId,question.options.map(o=>o.letter));
         if(response.ok){

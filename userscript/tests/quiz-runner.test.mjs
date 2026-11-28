@@ -212,7 +212,7 @@ test('编排：无法识别的题目进入 manual 而不是猜测', async () => 
   const snap = exports.QuizRunner.snapshot();
 
   assert.equal(snap.phase, 'manual');
-  assert.ok(String(snap.error).indexOf('无法可靠识别') !== -1, '实际：' + snap.error);
+  assert.ok(String(snap.error).indexOf('未找到可读选项') !== -1, '实际：' + snap.error);
 
   exports.QuizRunner.stop();
 });
@@ -264,4 +264,16 @@ for (const autoSubmit of [false,true]) test('桌面视频弹题按提交开关�
     assert.equal(submitted,autoSubmit?1:0);
     assert.equal(e.exports.QuizRunner.snapshot().submitted,autoSubmit);
   } finally {e.exports.QuizRunner.stop();e.window.close()}
+});
+
+test('无原生 radio 的 A、对 / B、错视觉判断题可识别并校验实际勾选',async()=>{
+ const e=env('<div class="ans-videoquiz"><div class="tkItem_title">这是一个足够长的模拟判断题。</div><ul><li role="radio" aria-checked="false">A、对</li><li role="radio" aria-checked="false">B、错</li></ul><a id="videoquiz-submit">提交</a></div>');
+ let requests=0,submitted=0;
+ for(const item of e.document.querySelectorAll('li'))item.addEventListener('click',()=>{for(const peer of item.parentElement.children)peer.setAttribute('aria-checked',String(peer===item));});
+ e.document.querySelector('#videoquiz-submit').addEventListener('click',()=>submitted++);
+ e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
+ e.context.QuizVision={readConfig:()=>({enabled:true}),ask:async(_image,_id,letters)=>{requests++;assert.deepEqual(Array.from(letters),['A','B']);return {ok:true,answers:['A']}}};
+ e.exports.Config.set('quizGateEnabled',true);
+ e.exports.Config.set('quizAutoSubmit',true);
+ try{assert(e.exports.QuizRunner.start());for(let i=0;i<20&&!submitted;i++)await sleep(20);assert.equal(requests,1);assert.equal(submitted,1);assert.equal(e.document.querySelector('li').getAttribute('aria-checked'),'true');}finally{e.exports.QuizRunner.stop();e.window.close()}
 });

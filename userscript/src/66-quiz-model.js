@@ -85,6 +85,17 @@ const QuizModel = (function () {
       if (items.length) return items;
     }
 
+    // Some player skins use visual radio controls rather than HTML inputs.
+    const labelled = [...root.querySelectorAll('li,label,[role=radio],[role=checkbox],.option-item,[class*=option],[class*=tkItem]')];
+    const explicit = labelled.filter(node => SEL.quizLetterPattern.test(textOf(node)));
+    const leaves = explicit.filter(node => !explicit.some(other => other !== node && node.contains(other) && textOf(other) === textOf(node)));
+    const distinct = new Map();
+    for (const box of leaves) {
+      const letter = textOf(box).match(SEL.quizLetterPattern)[1];
+      if (!distinct.has(letter)) distinct.set(letter, {box,input:null});
+    }
+    if (distinct.size >= 2) return [...distinct.values()];
+
     for (const selector of SEL.quizOptionBox) {
       let nodes = [];
       try {
@@ -138,7 +149,10 @@ const QuizModel = (function () {
       if (type === 'checkbox') hasCheckbox = true;
       if (type === 'radio') hasRadio = true;
     }
-    if (hasCheckbox) return TYPES.multiple;
+    if (hasCheckbox || items.some(item => item.box.getAttribute('role') === 'checkbox')) return TYPES.multiple;
+    const answers = items.map(item => optionText(item).trim());
+    if (answers.length === 2 && answers.every(answer => SEL.quizJudgeWords.test(answer))) return TYPES.judge;
+    if (items.length >= 2 && items.every(item => item.box.getAttribute('role') === 'radio')) return TYPES.single;
     if (hasRadio) {
       // 判断题：两个选项且文本是 正确/错误 之类
       const texts = items.map(function (item) {
@@ -258,7 +272,12 @@ const QuizModel = (function () {
 
   // 选项是否已被勾选（用于"应用建议"后自检）
   function isChecked(option) {
-    if (!option || !option.input) return null;
+    if (!option) return null;
+    if (!option.input) {
+      const control=option.box?.matches('[aria-checked],[aria-selected]')?option.box:option.box?.querySelector('[aria-checked],[aria-selected]');
+      const checked=control?.getAttribute('aria-checked')??control?.getAttribute('aria-selected');
+      return checked==='true'?true:checked==='false'?false:null;
+    }
     try {
       return !!option.input.checked;
     } catch (e) {

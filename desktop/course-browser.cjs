@@ -150,7 +150,7 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
       state.routeAttempts = 0;
     });
     wc.on('console-message', (_event, _level, message) => {
-      const eventCode = /^CX_PLAYBACK (media-deferred|recovering|background-pause|buffering-pause)$/.exec(typeof message === 'string' ? message : _level?.message)?.[1];
+      const eventCode = /^CX_PLAYBACK (media-deferred|recovering|background-pause|buffering-pause|quiz-parse-unavailable|quiz-capture-unavailable)$/.exec(typeof message === 'string' ? message : _level?.message)?.[1];
       if (eventCode && isAllowedNavigationUrl(wc.getURL())) log('[playback] ' + eventCode);
     });
     wc.on('did-finish-load', () => { log('web-page-loaded'); afterLoad(page).catch(() => log('web-ready-failed')); });

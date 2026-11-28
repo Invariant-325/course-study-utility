@@ -507,6 +507,10 @@ function bindAccount() {
       issues.push({ kind: 'warn', title: '还没填写模型密钥', fix: '在头像菜单的设置中填写模型密钥。' });
     }
     if(onCourse&&['needsReview','blocked','awaitingConfirm'].includes(s.state)){const rawReason=d.reason||s.awaitingReason||s.completion?.reasons?.join('; ')||s.lastError||'';const reason=/frame|catalog-unknown|unknown-state|无法判定|证据不足/.test(rawReason)?'还没查到准确进度。刷新后重试，或打开课程网页查看。':/未提交|提交|测验/.test(rawReason)?'本章习题还没完成或提交，请先处理习题。':'课程网站还没有确认完成。刷新进度后再试。';issues.push({kind:'warn',title:s.state==='awaitingConfirm'?'本章习题等待处理':'本章学习已停止',fix:rawReason||reason});if(nowChapter)nowChapter.textContent=rawReason||reason;}
+    if(onCourse && s.state==='quizWait' && s.quiz?.error){
+      issues.push({kind:'warn',title:'视频弹题等待处理',fix:s.quiz.error});
+      if(nowChapter)nowChapter.textContent=s.quiz.error;
+    }
     ISSUES = issues;
   }
 

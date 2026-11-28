@@ -1949,6 +1949,17 @@ const QuizModel = (function () {
       if (items.length) return items;
     }
 
+    // Some player skins use visual radio controls rather than HTML inputs.
+    const labelled = [...root.querySelectorAll('li,label,[role=radio],[role=checkbox],.option-item,[class*=option],[class*=tkItem]')];
+    const explicit = labelled.filter(node => SEL.quizLetterPattern.test(textOf(node)));
+    const leaves = explicit.filter(node => !explicit.some(other => other !== node && node.contains(other) && textOf(other) === textOf(node)));
+    const distinct = new Map();
+    for (const box of leaves) {
+      const letter = textOf(box).match(SEL.quizLetterPattern)[1];
+      if (!distinct.has(letter)) distinct.set(letter, {box,input:null});
+    }
+    if (distinct.size >= 2) return [...distinct.values()];
+
     for (const selector of SEL.quizOptionBox) {
       let nodes = [];
       try {
@@ -2002,7 +2013,10 @@ const QuizModel = (function () {
       if (type === 'checkbox') hasCheckbox = true;
       if (type === 'radio') hasRadio = true;
     }
-    if (hasCheckbox) return TYPES.multiple;
+    if (hasCheckbox || items.some(item => item.box.getAttribute('role') === 'checkbox')) return TYPES.multiple;
+    const answers = items.map(item => optionText(item).trim());
+    if (answers.length === 2 && answers.every(answer => SEL.quizJudgeWords.test(answer))) return TYPES.judge;
+    if (items.length >= 2 && items.every(item => item.box.getAttribute('role') === 'radio')) return TYPES.single;
     if (hasRadio) {
       // 判断题：两个选项且文本是 正确/错误 之类
       const texts = items.map(function (item) {
@@ -2122,7 +2136,12 @@ const QuizModel = (function () {
 
   // 选项是否已被勾选（用于"应用建议"后自检）
   function isChecked(option) {
-    if (!option || !option.input) return null;
+    if (!option) return null;
+    if (!option.input) {
+      const control=option.box?.matches('[aria-checked],[aria-selected]')?option.box:option.box?.querySelector('[aria-checked],[aria-selected]');
+      const checked=control?.getAttribute('aria-checked')??control?.getAttribute('aria-selected');
+      return checked==='true'?true:checked==='false'?false:null;
+    }
     try {
       return !!option.input.checked;
     } catch (e) {
@@ -4340,7 +4359,9 @@ const QuizRunner = (function () {
         parseWaitSince ||= Date.now();
         if (window.__cxHost && Date.now() - parseWaitSince < 4000) return;
         S.phase = PHASE.manual;
-        S.error = '无法可靠识别题目：' + question.reason;
+        const detail = ({'no-options':'未找到可读选项','unknown-type':'无法确认选项类型','no-stem':'题干尚未加载','too-few-options':'选项不完整','empty-option-text':'选项文字尚未加载'})[question.reason] || '题目结构无法识别';
+        S.error = '视频弹题：' + detail;
+        console.info('CX_PLAYBACK quiz-parse-unavailable');
         S.question = null;
         Log.warn(S.error + '，已转人工处理');
         publish();
@@ -4381,8 +4402,11 @@ const QuizRunner = (function () {
       let result;
       if(nativeVision){
         const questionId='video-quiz:'+question.hash;
-        const image=await window.__cxHost.captureQuestion({questionId});
-        if(!image?.ok)throw new Error(image?.reason||'视频题目截图失败');
+        let image=await window.__cxHost.captureQuestion({questionId});
+        if(!image?.ok && running && token===generation && QuizModel.parse(quizDocument).hash===question.hash){
+          image=await window.__cxHost.captureQuestion({questionId,minWidth:1600});
+        }
+        if(!image?.ok){console.info('CX_PLAYBACK quiz-capture-unavailable');throw new Error(image?.reason||'视频题目截图失败');}
         if (!running || token !== generation || QuizModel.parse(quizDocument).hash !== question.hash) return;
         const response=await QuizVision.ask(image.dataUrl,questionId,question.options.map(o=>o.letter));
         if(response.ok){
