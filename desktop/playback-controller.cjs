@@ -111,6 +111,9 @@ function createPlaybackController({browser, portal, resources}) {
       }
       const {candidates, runner, video, course} = await observe();
       if (course.verification) return portal.start();
+      if (runner?.state === 'quizWait' && runner.quiz?.phase === 'suggested') {
+        return {ok:false,error:'视频弹题已识别，请打开网页确认并提交'};
+      }
       const paused = modeFor(runner, video, course) === 'paused';
       for (const {frame} of candidates) {
         const result = await readFrame(frame, `(() => {

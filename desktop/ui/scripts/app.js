@@ -478,26 +478,33 @@ function bindAccount() {
     }
   }
 
+  function videoQuizNeedsConfirmation(state) {
+    return state.mode === 'waiting' && state.snap?.state === 'quizWait' && state.snap.quiz?.phase === 'suggested';
+  }
+
   async function loadRunnerState() {
     const d = await readRunner();
     RUNNER = d;
     const s = d.snap || {};
     playing = d.mode?d.mode==='playing':!!d.mounted&&['playing','locating','settling','advancing'].includes(s.state);
     const onCourse = !!d.mounted;
+    const confirmVideoQuiz = videoQuizNeedsConfirmation(d);
+    const waitingLabel = confirmVideoQuiz ? '等待确认视频弹题'
+      : /验证|登录/.test(d.reason || '') ? d.reason : '等待习题处理';
 
     // 顶栏上下文
     const ctxCourse = $('#ctxCourse');
     const ctxState = $('#ctxState');
     if (ctxCourse && onCourse && s.jobTitle) ctxCourse.textContent = String(s.jobTitle).slice(0, 40);
     if (ctxState) {
-      ctxState.textContent = d.mode?({playing:'播放中',paused:'已暂停',preparing:'正在准备',review:'学习已中断',working:'正在处理测验',waiting:/验证|登录/.test(d.reason||'')?d.reason:'等待习题处理',idle:'尚未开始'}[d.mode]||'') : onCourse ? (s.stateLabel || s.state || '就绪') : CHAPTERS.length?'章节已加载':'正在读取课程';
+      ctxState.textContent = d.mode?({playing:'播放中',paused:'已暂停',preparing:'正在准备',review:'学习已中断',working:'正在处理测验',waiting:waitingLabel,idle:'尚未开始'}[d.mode]||'') : onCourse ? (s.stateLabel || s.state || '就绪') : CHAPTERS.length?'章节已加载':'正在读取课程';
     }
 
     // 工作区当前播放
     const nowState = $('#nowState');
     const nowChapter = $('#nowChapter');
     const nowRing = $('#nowRing');
-    if (nowState) nowState.textContent = d.mode?({playing:'播放中',paused:'已暂停',preparing:'正在准备',review:'学习已中断',working:'正在处理测验',waiting:/验证|登录/.test(d.reason||'')?d.reason:'等待习题处理',idle:'尚未开始'}[d.mode]||'') : onCourse ? (s.stateLabel || '就绪') : CHAPTERS.length?'可以开始学习':'正在读取章节';
+    if (nowState) nowState.textContent = d.mode?({playing:'播放中',paused:'已暂停',preparing:'正在准备',review:'学习已中断',working:'正在处理测验',waiting:waitingLabel,idle:'尚未开始'}[d.mode]||'') : onCourse ? (s.stateLabel || '就绪') : CHAPTERS.length?'可以开始学习':'正在读取章节';
     if (nowChapter) {
       const v = s.video || {};
       const pct = v.duration > 0 ? Math.round(((v.currentTime || 0) / v.duration) * 100) : 0;
@@ -517,6 +524,10 @@ function bindAccount() {
       issues.push({ kind: 'warn', title: '还没填写模型密钥', fix: '在头像菜单的设置中填写模型密钥。' });
     }
     if(onCourse&&['needsReview','blocked','awaitingConfirm'].includes(s.state)){const rawReason=d.reason||s.awaitingReason||s.completion?.reasons?.join('; ')||s.lastError||'';const reason=/frame|catalog-unknown|unknown-state|无法判定|证据不足/.test(rawReason)?'还没查到准确进度。刷新后重试，或打开课程网页查看。':/未提交|提交|测验/.test(rawReason)?'本章习题还没完成或提交，请先处理习题。':'课程网站还没有确认完成。刷新进度后再试。';issues.push({kind:'warn',title:s.state==='awaitingConfirm'?'本章习题等待处理':'本章学习已停止',fix:rawReason||reason});if(nowChapter)nowChapter.textContent=rawReason||reason;}
+    if (confirmVideoQuiz && nowChapter) {
+      nowChapter.textContent = s.quiz.applied ? '已勾选答案，在网页确认并提交后继续播放。'
+        : '已识别题目，在网页选择并提交后继续播放。';
+    }
     if(onCourse && s.state==='quizWait' && s.quiz?.error){
       issues.push({kind:'warn',title:'视频弹题等待处理',fix:s.quiz.error});
       if(nowChapter)nowChapter.textContent=s.quiz.error;
@@ -601,9 +612,9 @@ function bindAccount() {
 
   let actionBusy=false,platformWebVisible=false;
   async function setPlatformWeb(force){const result=await App.toggleWeb(force);platformWebVisible=!!result.visible;const label=$('#webPillLabel');if(label)label.textContent=platformWebVisible?'隐藏网页':'网页';updateFab();return result;}
-  function controlAction(){return RUNNER.mode==='preparing'?'pause':RUNNER.mode==='working'?'pause':playing?'pause':['paused','waiting','review'].includes(RUNNER.mode)||['paused','blocked','needsReview','awaitingConfirm','quizWait'].includes(RUNNER.snap?.state)?'resume':'start';}
+  function controlAction(){if(videoQuizNeedsConfirmation(RUNNER))return 'show-video-quiz';return RUNNER.mode==='preparing'?'pause':RUNNER.mode==='working'?'pause':playing?'pause':['paused','waiting','review'].includes(RUNNER.mode)||['paused','blocked','needsReview','awaitingConfirm','quizWait'].includes(RUNNER.snap?.state)?'resume':'start';}
   function updateFab() {
-    const action=controlAction(),label=RUNNER.mode==='review'?'重新检查本章':RUNNER.mode==='waiting'?(/习题|测验/.test(RUNNER.reason||RUNNER.snap?.awaitingReason||'')?'继续处理习题':'重新检查任务'):RUNNER.mode==='preparing'?'取消准备':action==='pause'?'暂停':action==='resume'?'继续学习':'开始学习';
+    const action=controlAction(),label=action==='show-video-quiz'?'打开网页确认':RUNNER.mode==='review'?'重新检查本章':RUNNER.mode==='waiting'?(/习题|测验/.test(RUNNER.reason||RUNNER.snap?.awaitingReason||'')?'继续处理习题':'重新检查任务'):RUNNER.mode==='preparing'?'取消准备':action==='pause'?'暂停':action==='resume'?'继续学习':'开始学习';
     const icon=action==='pause'?'<path d="M9 5v14M15 5v14"/>':'<path d="M8 5l11 7-11 7z"/>';
     const fab=$('#fab');if(fab){fab.style.display='none';fab.classList.toggle('is-playing',action==='pause');}
     if($('#fabLabel'))$('#fabLabel').textContent=label;
@@ -820,6 +831,17 @@ function bindAccount() {
     catch (e) { snack('窗口操作失败：' + e.message); }
   }
   async function runnerAction(method) {
+    if (method === 'show-video-quiz') {
+      if (actionBusy || !App?.toggleWeb) return;
+      actionBusy = true;
+      updateFab();
+      try {
+        const result = await setPlatformWeb(true);
+        if (!result?.visible) snack('未能显示课程网页');
+      } catch { snack('未能显示课程网页'); }
+      finally { actionBusy = false; updateFab(); }
+      return;
+    }
     if(App?.playbackCommand){
       if(actionBusy)return;actionBusy=true;updateFab();
       try{const result=await App.playbackCommand(method);snack(result?.ok?(result.pending?'正在准备课程，可取消':({start:'已请求开始',resume:'已请求继续',pause:'已暂停',stop:'已停止'}[method])):result?.error||'操作未生效');await loadRunnerState();}
