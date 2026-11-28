@@ -1,3 +1,4 @@
+const {withDeadline}=require('./playback-deadline.cjs');
 const { PORTAL_URL, isPlatformUrl, isAllowedNavigationUrl, isLandingUrl, clickCourseMenu } = require('./browser-policy.cjs');
 
 function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, defaultMuted = false }) {
@@ -64,7 +65,17 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
     if (!isAllowedNavigationUrl(url)) {blocked();return { ok: false, error: '仅允许打开 HTTPS 平台页面' };}
     const state = states.get(page);
     state.error = '';
-    try { await page.webContents.loadURL(url); return { ok: true }; }
+    const request = (state.loadRequest || 0) + 1;
+    state.loadRequest = request;
+    try {
+      const done = await withDeadline(page.webContents.loadURL(url).then(() => true), 15000, false);
+      if (done) return {ok:true};
+      if (!page.webContents.isDestroyed() && state.loadRequest === request) {
+        page.webContents.stop();
+        state.error = '课程页面加载超时，可重新打开课程';
+      }
+      return {ok:false,error:'课程页面加载超时，可重新打开课程'};
+    }
     catch (e) {
       if (e.code === 'ERR_ABORTED') return { ok: true };
       state.error = '页面加载失败：' + (e.code || 'NETWORK_ERROR') + '，可点击刷新重试';
@@ -73,10 +84,6 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
   }
   async function afterLoad(page) {
     const wc = page.webContents;
-    wc.on('console-message', (_event, _level, message) => {
-      const eventCode = /^CX_PLAYBACK (media-deferred|recovering|background-pause|buffering-pause)$/.exec(typeof message === 'string' ? message : _level?.message)?.[1];
-      if (eventCode && isAllowedNavigationUrl(wc.getURL())) log('[playback] ' + eventCode);
-    });
     if (wc.isDestroyed()) return;
     const state = states.get(page);
     state.error = '';
@@ -141,6 +148,10 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
       state.epoch++;
       state.menuOpened = false;
       state.routeAttempts = 0;
+    });
+    wc.on('console-message', (_event, _level, message) => {
+      const eventCode = /^CX_PLAYBACK (media-deferred|recovering|background-pause|buffering-pause)$/.exec(typeof message === 'string' ? message : _level?.message)?.[1];
+      if (eventCode && isAllowedNavigationUrl(wc.getURL())) log('[playback] ' + eventCode);
     });
     wc.on('did-finish-load', () => { log('web-page-loaded'); afterLoad(page).catch(() => log('web-ready-failed')); });
     wc.on('did-frame-finish-load', () => inject(wc));

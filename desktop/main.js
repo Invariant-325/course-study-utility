@@ -934,7 +934,7 @@ function registerIpc() {
       const frames=[];collectFrames(view.webContents.mainFrame,frames);
       let data=null;
       for(const frame of frames){if(!isPlatformUrl(frame.url))continue;
-        const value=await frame.executeJavaScript(code,true).catch(()=>null);
+        const value=await require('./playback-deadline.cjs').readFrame(frame,code);
         if(value?.ok&&value.items?.length){data=value;break;}
       }
       const landing=await coursePortal.overview();

@@ -1,3 +1,4 @@
+const {readFrame,withDeadline}=require('./playback-deadline.cjs');
 const { createHash } = require('node:crypto');
 const { isPlatformUrl } = require('./browser-policy.cjs');
 const { catalogCode,refreshCatalogCode } = require('./page-catalog.cjs');
@@ -59,13 +60,26 @@ function enterStudyPage() {
   if(!menu)return false;menu.click();return true;
 }
 
-function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStrategy=()=> 'auto' }) {
+function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStrategy=()=> 'auto', preparationTimeoutMs=25000 }) {
   const courses = new Map();
   let profile={name:'',avatar:''};
   let selected = '', pendingStart = false, busy = false, refreshBusy = false, stopped = false;
   let state = { phase:'loading', selected:'', verification:null, error:'', count:0 };
   const attempted = new Map();
-  let openingSince=0;
+  let openingSince=0, pendingSince=0, startGeneration=0;
+  let preparationError='';
+  function failPreparation(reason) {
+    pendingStart=false;
+    startGeneration++;
+    preparationError=reason;
+    state.phase='manual';
+    state.error=reason;
+  }
+  function expirePreparation() {
+    if(pendingStart&&!state.verification&&Date.now()-pendingSince>=preparationTimeoutMs){
+      failPreparation('准备课程超时，可点击「重新检查本章」重试');
+    }
+  }
   function frames() {
     const wc = (browser.studyView||browser.view)?.webContents;
     if (!wc || wc.isDestroyed()) return [];
@@ -73,7 +87,7 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
     while (queue.length && out.length < 100) { const f=queue.shift(); try { if(isPlatformUrl(f.url))out.push(f); queue.push(...f.frames); } catch {} }
     return out;
   }
-  async function read(frame, fn) { let timer;try{return await Promise.race([frame.executeJavaScript('(' + fn.toString() + ')()', true),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('frame timeout')),4000)})]);}finally{clearTimeout(timer)}}
+  const read = (frame, fn) => readFrame(frame, '(' + fn.toString() + ')()', true);
   function remember(list) {
     for (const item of list) {
       if (!isPlatformUrl(item.url)) continue;
@@ -88,28 +102,31 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
     if (!rect.width) return null;
     while (child.parent) {
       const parent = child.parent;
-      const offset = await parent.executeJavaScript(`(()=>{const url=${JSON.stringify(child.url)},name=${JSON.stringify(child.name || '')};const all=[...document.querySelectorAll('iframe,frame')];let matches=all.filter(e=>e.src===url||(name&&e.name===name));if(matches.length!==1&&all.length===1)matches=all;if(matches.length!==1)return null;const e=matches[0],r=e.getBoundingClientRect();return{x:r.x+e.clientLeft,y:r.y+e.clientTop}})()`);
+      const offset = await readFrame(parent, `(()=>{const url=${JSON.stringify(child.url)},name=${JSON.stringify(child.name || '')};const all=[...document.querySelectorAll('iframe,frame')];let matches=all.filter(e=>e.src===url||(name&&e.name===name));if(matches.length!==1&&all.length===1)matches=all;if(matches.length!==1)return null;const e=matches[0],r=e.getBoundingClientRect();return{x:r.x+e.clientLeft,y:r.y+e.clientTop}})()`);
       if (!offset) return null;
       rect.x += offset.x; rect.y += offset.y; child = parent;
     }
     const bounds=browser.view.getBounds();
     if(rect.x<0||rect.y<0||rect.x+rect.width>bounds.width||rect.y+rect.height>bounds.height)return null;
-    const image = await wc.capturePage({x:Math.floor(rect.x),y:Math.floor(rect.y),width:Math.ceil(rect.width),height:Math.ceil(rect.height)});
-    return image.isEmpty() ? null : image.toDataURL();
+    const image = await withDeadline(wc.capturePage({x:Math.floor(rect.x),y:Math.floor(rect.y),width:Math.ceil(rect.width),height:Math.ceil(rect.height)}),3500,null);
+    return !image || image.isEmpty() ? null : image.toDataURL();
   }
   async function tick() {
-    if (busy || stopped) return; busy=true;
+    expirePreparation();
+    if (busy || stopped || preparationError) return; busy=true;
+    const generation=startGeneration;
     try {
       const all = frames();if(all.length)state.error='';
       for(const frame of all){if(!/^https?:\/\/i\.chaoxing\.com(?:[:/]|$)/.test(frame.url))continue;
-        try{const p=await frame.executeJavaScript(`(()=>{const e=document.querySelector('#personalName,.personalName,.user-name,#userName,#username,#space_nickname,.userInfo .name,.user-info .name');let name=(e?.textContent||e?.getAttribute('title')||'').trim();if(!name){const m=(document.body?.innerText||'').match(/账号[：:]\\s*([^\\n]{1,40})/);if(m)name=m[1].trim()}const img=document.querySelector('#userPhoto,.personalHead img,.personalPic img,.userInfo img,.user-info img,img[id*=head],img[class*=avatar],img[src*=portrait],img[src*=photo]');return{name:name.slice(0,60),avatar:img?.currentSrc||img?.src||''}})()`);if(p.name)profile={name:p.name,avatar:isPlatformUrl(p.avatar)?p.avatar:''};}catch{}}
+        try{const p=await readFrame(frame, `(()=>{const e=document.querySelector('#personalName,.personalName,.user-name,#userName,#username,#space_nickname,.userInfo .name,.user-info .name');let name=(e?.textContent||e?.getAttribute('title')||'').trim();if(!name){const m=(document.body?.innerText||'').match(/账号[：:]\\s*([^\\n]{1,40})/);if(m)name=m[1].trim()}const img=document.querySelector('#userPhoto,.personalHead img,.personalPic img,.userInfo img,.user-info img,img[id*=head],img[class*=avatar],img[src*=portrait],img[src*=photo]');return{name:name.slice(0,60),avatar:img?.currentSrc||img?.src||''}})()`);if(p?.name)profile={name:p.name,avatar:isPlatformUrl(p.avatar)?p.avatar:''};}catch{}}
 
       // The course list can be embedded in cross-origin portal frames.
-      for (const frame of all) { try { remember(await read(frame,readCourseLinks)); } catch {} }
+      for (const links of await Promise.all(all.map(frame=>read(frame,readCourseLinks)))) if (links) remember(links);
       let verification = null;
-      for (const frame of all) {
+      const challenges=await Promise.all(all.map(frame=>read(frame,readChallenge)));
+      for (const [index,frame] of all.entries()) {
         try {
-          const challenge=await read(frame,readChallenge);
+          const challenge=challenges[index];
           if (!challenge) continue;
           if (!challenge.image && challenge.source && isPlatformUrl(challenge.source)) {
             try {
@@ -125,39 +142,48 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
           verification={kind:challenge.kind,image:challenge.image,expired:challenge.expired}; break;
         } catch { /* Frame can navigate during an auth callback. */ }
       }
+      if(generation!==startGeneration)return;
+      if(state.verification&&!verification&&pendingStart)pendingSince=Date.now();
       state.verification=verification;
       if (verification) { onActivity(false);openingSince=Date.now();state.phase=verification.kind==='face'?'verification':'login'; return; }
       const wc=browser.view?.webContents;
       if (!wc || wc.isDestroyed()) return;
-      let ready={mounted:false},studyFrame=null;
-      for(const frame of all){
-        const value=await frame.executeJavaScript(`(()=>{const a=window.__cxNaturalWatchApp;return {mounted:!!(a?.tree&&a?.runner&&location.pathname.toLowerCase().endsWith('/mycourse/studentstudy')),state:a?.runner?.snapshot?.().state}})()`).catch(()=>({mounted:false}));
-        if(value.mounted){ready=value;studyFrame=frame;break;}
-      }
-      if (ready.mounted) {
-        await studyFrame.executeJavaScript('Promise.resolve(window.__cxNaturalWatchApp.runner.refreshProgress?.(false))',true).catch(()=>null);
+      const readiness=await Promise.all(all.map(frame=>readFrame(frame,
+        `(()=>{const a=window.__cxNaturalWatchApp;return {mounted:!!(a?.tree&&a?.runner&&(location.pathname.toLowerCase().split('/').filter(Boolean).slice(-2).join('/')==='mycourse/studentstudy'||a.tree.catalogEntries?.()?.items?.length)),state:a?.runner?.snapshot?.().state}})()`)));
+      if(generation!==startGeneration)return;
+      const readyIndex=readiness.findIndex(value=>value?.mounted);
+      if (readyIndex>=0) {
+        const ready=readiness[readyIndex],studyFrame=all[readyIndex];
+        if(generation!==startGeneration)return;
+        if(!pendingStart)void readFrame(studyFrame,'Promise.resolve(window.__cxNaturalWatchApp.runner.refreshProgress?.(false))');
         onActivity(['playing','locating','settling','advancing','quizWait','awaitingConfirm'].includes(ready.state));
         state.phase=['playing','locating','settling','advancing','quizWait','awaitingConfirm'].includes(ready.state)?'running':'ready'; state.error='';
         if (pendingStart) {
           const selectedAtStart=selected;
-          const started=await studyFrame.executeJavaScript('Promise.resolve(window.__cxNaturalWatchApp.runner.start()).then(()=>true)',true).catch(()=>false);
+          const started=await readFrame(studyFrame,'(()=>{const runner=window.__cxNaturalWatchApp?.runner;return runner && (["playing","locating","advancing","settling","quizWait"].includes(runner.snapshot().state) || runner.start()===true)})()',true);
           // Navigation can detach the frame between readiness and execution.
           // Keep the request pending until the actual call succeeds.
-          if(started&&selected===selectedAtStart){pendingStart=false;state.phase='running';}
+          if(generation!==startGeneration||selected!==selectedAtStart)return;
+          if(started){pendingStart=false;state.phase='running';}
+          else if(started===false)failPreparation('播放器未能启动，可点击「重新检查本章」重试');
         }
       } else if (selected) {
         onActivity(false);
         state.phase='opening';
         let catalogFrame=null,catalog=null;
-        for(const frame of all){const value=await frame.executeJavaScript(catalogCode(),true).catch(()=>null);if(value?.ok){catalog=value;catalogFrame=frame;break;}}
-        if(catalog){catalogFrame.executeJavaScript(refreshCatalogCode(),true).catch(()=>null);state.phase='chapters';state.error='';if(!pendingStart)return;}
-        if(Date.now()-openingSince>25000){state.phase='manual';state.error='未能打开章节，可在主界面重试或显示网页查看';}
+        const catalogs=await Promise.all(all.map(frame=>readFrame(frame,catalogCode())));
+        if(generation!==startGeneration)return;
+        const catalogIndex=catalogs.findIndex(value=>value?.ok);
+        if(catalogIndex>=0){catalog=catalogs[catalogIndex];catalogFrame=all[catalogIndex];}
+        if(catalog){void readFrame(catalogFrame,refreshCatalogCode());state.phase='chapters';state.error='';if(!pendingStart)return;}
+        if(!pendingStart&&Date.now()-openingSince>preparationTimeoutMs){state.phase='manual';state.error='未能打开章节，可在主界面重试或显示网页查看';return;}
         if(catalog&&pendingStart){
           const key=catalogFrame.url,attempt=attempted.get(key);
           if(attempt&&Date.now()-attempt.at<4000)return;
-          if(attempt?.count>=3){state.phase='manual';state.error='章节打开失败，可重新选择章节重试';return;}
-          const result=await catalogFrame.executeJavaScript(catalogCode({strategy:getStrategy()}),true).catch(()=>({ok:false}));
-          if(result.reason==='no-pending-chapter'){pendingStart=false;state.phase='complete';return;}
+          if(attempt?.count>=3){failPreparation('章节打开失败，可重新选择章节重试');return;}
+          const result=await readFrame(catalogFrame,catalogCode({strategy:getStrategy()}),true);
+          if(generation!==startGeneration)return;
+          if(result?.reason==='no-pending-chapter'){pendingStart=false;state.phase='complete';return;}
           attempted.set(key,{at:Date.now(),count:(attempt?.count||0)+1});return;
         }
         for (const frame of all) {
@@ -174,14 +200,14 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
   return {
     scanCandidates() {return [...courses.values()].map(({id,url})=>({id,url}));},
     async list() { await tick(); return {ok:true,courses:[...courses.values()].map(({id,name,cover})=>({id,name,cover})),state:{...state},profile:{...profile}}; },
-    status() { return {...state,pendingStart,...(browser.info?.().error?{error:browser.info().error}:{})}; },
+    status() { expirePreparation();return {...state,pendingStart,...(!state.error&&browser.info?.().error?{error:browser.info().error}:{})}; },
     async overview() {
-      for(const frame of frames()){try{const data=await frame.executeJavaScript(catalogCode(),true);if(data?.ok)return data;}catch{}}
-      return {ok:false,reason:'no-catalog'};
+      const values=await Promise.all(frames().map(frame=>readFrame(frame,catalogCode())));
+      return values.find(value=>value?.ok)||{ok:false,reason:'no-catalog'};
     },
     async refreshProgress(){
       for(const frame of frames()){
-        const runner=await frame.executeJavaScript('window.__cxNaturalWatchApp?.runner?.refreshProgress?.(true)').catch(()=>null);
+        const runner=await readFrame(frame,'window.__cxNaturalWatchApp?.runner?.refreshProgress?.(true)');
         if(runner)return runner;
         const catalog=await frame.executeJavaScript(catalogCode()).catch(()=>null);
         if(catalog?.ok)return frame.executeJavaScript(refreshCatalogCode(true)).catch(()=>({ok:false}));
@@ -202,7 +228,7 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
       if(pendingStart||state.phase==='running')return {ok:false,error:'任务执行中，停止后再刷新课程列表'};
       refreshBusy=true;
       try {
-        selected=''; state.selected=''; courses.clear();state.count=0;attempted.clear(); state.phase='loading';
+        preparationError='';startGeneration++;selected=''; state.selected=''; courses.clear();state.count=0;attempted.clear(); state.phase='loading';
         await browser.home();
         const found=new Set();
         for(let page=0;page<40;page++) {
@@ -222,13 +248,18 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
     },
     async open(id) {
       const course=courses.get(String(id)); if(!course)return {ok:false,error:'课程不存在，先重新读取课程列表'};
-      selected=course.id;openingSince=Date.now();state.selected=selected;pendingStart=false;attempted.clear();state.phase='opening';state.error='';state.verification=null;
+      startGeneration++;preparationError='';selected=course.id;openingSince=Date.now();state.selected=selected;pendingStart=false;attempted.clear();state.phase='opening';state.error='';state.verification=null;
       const result=await browser.goto(course.url); if(!result.ok)return result;
       await tick();return {ok:true,state:{...state}};
     },
-    async start() { if(!selected)return {ok:false,error:'先从主界面选择一门课程'};pendingStart=true;await tick();return {ok:true,pending:state.phase!=='running',state:{...state}}; },
-    cancelStart() { pendingStart=false; },
-    close() {stopped=true;pendingStart=false;onActivity(false);clearInterval(timer);courses.clear();state.verification=null;},
+    async start() {
+      if(!selected)return {ok:false,error:'先从主界面选择一门课程'};
+      preparationError='';state.error='';attempted.clear();pendingStart=true;pendingSince=Date.now();startGeneration++;
+      void tick();
+      return {ok:true,pending:true,state:{...state}};
+    },
+    cancelStart() { pendingStart=false;startGeneration++; },
+    close() {stopped=true;pendingStart=false;startGeneration++;onActivity(false);clearInterval(timer);courses.clear();state.verification=null;},
     tick,
   };
 }

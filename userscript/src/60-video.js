@@ -131,9 +131,16 @@ const VideoCtl = (function () {
       /* 部分播放器包装层会抛错，忽略 */
     }
 
+    let timer;
     try {
-      // 已播完的元素先归零会制造成"重播"，这里只在确实未开始时调用
-      await target.play();
+      const started = await Promise.race([
+        Promise.resolve(target.play()).then(() => true),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), 10000); }),
+      ]);
+      if (!started) {
+        try { target.pause(); } catch {}
+        return {ok:false,reason:'play-timeout'};
+      }
       return { ok: true };
     } catch (error) {
       return {
@@ -141,6 +148,8 @@ const VideoCtl = (function () {
         reason: (error && error.name) || 'play-rejected',
         message: (error && error.message) || '',
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

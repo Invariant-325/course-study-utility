@@ -1,3 +1,4 @@
+const {readFrame,withDeadline}=require('./playback-deadline.cjs');
 const {isPlatformUrl}=require('./browser-policy.cjs');
 function inspectPlayback(){
  const a=window.__cxNaturalWatchApp;a?.runner?.reconcilePlayback?.();
@@ -11,14 +12,14 @@ function createPlaybackController({browser,portal,resources}){
  const score=r=>(r?.jobTitle?100:0)+(r?.running?30:0)+(['playing','paused'].includes(r?.state)?20:['needsReview','blocked','awaitingConfirm'].includes(r?.state)?10:0);
  function frames(){const root=(browser.studyView||browser.view)?.webContents?.mainFrame;if(!root)return [];const all=[],queue=[root];while(queue.length&&all.length<100){const frame=queue.shift();try{if(isPlatformUrl(frame.url))all.push(frame);queue.push(...frame.frames)}catch{}}return all;}
  async function status(){
-  const values=[];for(const frame of frames()){try{values.push(await frame.executeJavaScript('('+inspectPlayback.toString()+')()'))}catch{}}
+  const values=(await Promise.all(frames().map(frame=>readFrame(frame,'('+inspectPlayback.toString()+')()')))).filter(Boolean);
   const runner=values.map(v=>v.runner).filter(Boolean).sort((a,b)=>score(b)-score(a))[0]||null;
   const video=values.map(v=>v.video).find(v=>v&&!v.paused&&!v.ended)||values.map(v=>v.video).find(Boolean)||runner?.video||null;
-  let resource=await resources?.status?.();
-  if(resource?.active&&runner&&['stopped','completed','blocked','needsReview'].includes(runner.state)){await resources.stop();resource={active:false};}
-  const state=runner?.state||'idle',pending=portal.status().pendingStart;
-  const mode=video&&!video.paused&&!video.ended?'playing':pending?'preparing':['locating','settling','advancing'].includes(state)?'preparing':video?.paused&&!video.ended&&state==='playing'?'paused':state==='playing'?'playing':state==='awaitingConfirm'?'waiting':['blocked','needsReview'].includes(state)?'review':state==='paused'?'paused':state==='quizWait'&&runner?.running?'working':['quizWait','awaitingConfirm'].includes(state)?'waiting':'idle';
-  return {ok:true,runner,video:resource?.active?resource.media:video,mode:resource?.active?(resource.paused?'paused':'playing'):mode,busy,reason:resource?.active?resource.reason:runner?.awaitingReason||runner?.lastError||runner?.completion?.reasons?.join('; ')||runner?.blockedReason||runner?.noteReason||''};
+  let resource=resources ? await withDeadline(resources.status(),3500,null).catch(()=>null) : null;
+  if(resource?.active&&runner&&['stopped','completed','blocked','needsReview'].includes(runner.state)){await withDeadline(resources.stop(),3500,null).catch(()=>null);resource={active:false};}
+  const state=runner?.state||'idle',course=portal.status(),pending=course.pendingStart;
+  const mode=video&&!video.paused&&!video.ended?'playing':course.verification?'waiting':course.phase==='manual'?'review':pending?'preparing':['locating','settling','advancing'].includes(state)?'preparing':video?.paused&&!video.ended&&state==='playing'?'paused':state==='playing'?'playing':state==='awaitingConfirm'?'waiting':['blocked','needsReview'].includes(state)?'review':state==='paused'?'paused':state==='quizWait'&&runner?.running?'working':['quizWait','awaitingConfirm'].includes(state)?'waiting':'idle';
+  return {ok:true,runner,video:resource?.active?resource.media:video,mode:resource?.active?(resource.paused?'paused':'playing'):mode,busy,reason:resource?.active?resource.reason:course.verification?(course.verification.kind==='face'?'等待人脸验证':'等待登录'):course.phase==='manual'?course.error:runner?.awaitingReason||runner?.lastError||runner?.completion?.reasons?.join('; ')||runner?.blockedReason||runner?.noteReason||''};
  }
  async function command(action){
   if(busy)return {ok:false,error:'操作正在执行'};
@@ -26,16 +27,17 @@ function createPlaybackController({browser,portal,resources}){
   busy=true;
   try{
    if(action==='pause'||action==='stop'){
-    portal.cancelStart();if(action==='stop')await resources?.stop?.();else await resources?.pause?.();
-    for(const frame of frames())await frame.executeJavaScript(`(()=>{const r=window.__cxNaturalWatchApp?.runner;if(r){if(${JSON.stringify(action)}==='pause'){if(r.pause?.()===false)r.stop?.();}else r.stop?.();}for(const v of document.querySelectorAll('video'))v.pause();return true})()`,true).catch(()=>false);
+    portal.cancelStart();
+    if(resources) await withDeadline(action==='stop'?resources.stop():resources.pause(),3500,null).catch(()=>null);
+    await Promise.all(frames().map(frame=>readFrame(frame,`(()=>{const r=window.__cxNaturalWatchApp?.runner;if(r){if(${JSON.stringify(action)}==='pause'){if(r.pause?.()===false)r.stop?.();}else r.stop?.();}for(const v of document.querySelectorAll('video'))v.pause();return true})()`,true)));
     return {ok:true};
    }
    const observed=await status();
    const pausedMedia=observed.mode==='paused'||!!observed.video?.paused&&!observed.video?.ended;
-   const candidates=[];for(const frame of frames()){const value=await frame.executeJavaScript('('+inspectPlayback.toString()+')()').catch(()=>null);if(value?.runner)candidates.push({frame,runner:value.runner});}
+   const candidates=(await Promise.all(frames().map(async frame=>({frame,runner:(await readFrame(frame,'('+inspectPlayback.toString()+')()'))?.runner})))).filter(item=>item.runner);
    candidates.sort((a,b)=>score(b.runner)-score(a.runner));
    for(const {frame} of candidates){
-    const result=await frame.executeJavaScript(`(()=>{const r=window.__cxNaturalWatchApp?.runner;if(!r)return null;const s=r.snapshot();const method=['paused','blocked','awaitingConfirm','needsReview','quizWait'].includes(s.state)?'resume':'start';if(s.running&&s.state==='playing'){if(${pausedMedia}){if(r.pause()===false)return {ok:false};return {ok:r.resume()!==false};}return {ok:true,alreadyRunning:true};}return {ok:r[method]()!==false};})()`,true).catch(()=>null);
+    const result=await readFrame(frame, `(()=>{const r=window.__cxNaturalWatchApp?.runner;if(!r)return null;const s=r.snapshot();const method=['paused','blocked','awaitingConfirm','needsReview','quizWait'].includes(s.state)?'resume':'start';if(s.running&&s.state==='playing'){if(${pausedMedia}){if(r.pause()===false)return {ok:false};return {ok:r.resume()!==false};}return {ok:true,alreadyRunning:true};}return {ok:r[method]()!==false};})()`,true);
     if(result)return result.ok?result:{ok:false,error:'当前任务状态不允许启动，先查看异常提示'};
    }
    return await portal.start();
