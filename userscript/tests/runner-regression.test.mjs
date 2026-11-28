@@ -411,5 +411,8 @@ test('视频已经在播且没有 pause 事件时也检测播放器子文档的�
     assert(await waitForState(Runner,'quizWait',1600));
     assert.equal(detectedDoc,playerDoc);
     assert.equal(media.state.paused,true);
+    media.state.paused=false;
+    media.video.dispatchEvent(new playerDoc.defaultView.Event('playing'));
+    assert.equal(media.state.paused,true, '弹题仍在时阻止播放器自行恢复');
   } finally {Runner.stop();e.window.close()}
 });

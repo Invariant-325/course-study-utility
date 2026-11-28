@@ -237,6 +237,7 @@ test('弹题容器先出现、选项晚到时等待并只识别一次', async ()
   let calls=0;
   e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
   e.context.QuizVision={readConfig:()=>({enabled:true}),ask:async()=>{calls++;return {ok:true,answers:['A']}}};
+  e.exports.Config.set('quizGateEnabled',true);
   try {
     assert(e.exports.QuizRunner.start());
     assert.equal(e.exports.QuizRunner.snapshot().phase,'detecting');
@@ -245,5 +246,22 @@ test('弹题容器先出现、选项晚到时等待并只识别一次', async ()
     for(let i=0;i<30&&!calls;i++)await sleep(25);
     assert.equal(calls,1);
     assert.equal(e.exports.QuizRunner.snapshot().phase,'suggested');
+  } finally {e.exports.QuizRunner.stop();e.window.close()}
+});
+
+for (const autoSubmit of [false,true]) test('桌面视频弹题按提交开关执行，且只提交已验证的选项 '+autoSubmit, async () => {
+  const e=env(SINGLE_HTML);
+  let submitted=0;
+  e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
+  e.context.QuizVision={readConfig:()=>({enabled:true}),ask:async()=>({ok:true,answers:['A']})};
+  e.exports.Config.set('quizGateEnabled',true);
+  e.exports.Config.set('quizAutoSubmit',autoSubmit);
+  e.document.querySelector('#videoquiz-submit').addEventListener('click',()=>submitted++);
+  try {
+    assert(e.exports.QuizRunner.start());
+    for(let i=0;i<20&&!e.exports.QuizRunner.snapshot().applied;i++) await sleep(20);
+    assert.equal(e.document.querySelector('input[value=A]').checked,true);
+    assert.equal(submitted,autoSubmit?1:0);
+    assert.equal(e.exports.QuizRunner.snapshot().submitted,autoSubmit);
   } finally {e.exports.QuizRunner.stop();e.window.close()}
 });

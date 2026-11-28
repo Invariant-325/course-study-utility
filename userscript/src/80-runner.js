@@ -455,6 +455,10 @@ const Runner = (function () {
         onPause(token);
       },
       onPlaying: function () {
+        if (!isStale(token) && sm.state() === 'quizWait' && PauseClassifier.findQuizRoot(video.ownerDocument)) {
+          video.pause();
+          return;
+        }
         if (!unattendedPlayback()) R.resumeAttempts = 0;
         publish();
       },
@@ -953,7 +957,13 @@ const Runner = (function () {
 
   function watchVideoQuiz(video, token) {
     if (typeof QuizRunner === 'undefined') return;
-    const check = () => handleVisibleQuiz(token, video);
+    const check = () => {
+      if(!isStale(token)&&sm.state()==='quizWait'&&!video.paused&&PauseClassifier.findQuizRoot(video.ownerDocument)){
+        video.pause();
+        return;
+      }
+      handleVisibleQuiz(token, video);
+    };
     const Observer = video.ownerDocument.defaultView?.MutationObserver;
     if (Observer && video.ownerDocument.body) {
       R.quizProbeObserver = new Observer(() => { if (video.paused) check(); });

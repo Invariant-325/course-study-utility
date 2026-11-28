@@ -6,7 +6,7 @@
 // 安全与成本约束：
 //   - 只用 MutationObserver + 低频兜底检查，不截图、不持续调模型
 //   - 同一题目 hash 只请求一次（Llm 内部缓存 + 本模块 lastHash 双重去重）
-//   - 提交永远需要用户显式点击；脚本只负责"应用建议（勾选）"
+//   - 桌面端自动提交需启用对应设置，并确认页面实际选中了模型返回的选项
 //   - 无法识别 / 请求失败 → 进入 manual，不重试、不猜
 //   - 识别不到题目时不会阻塞播放（由 Runner 决定恢复时机）
 // ---------------------------------------------------------------------------
@@ -42,6 +42,8 @@ const QuizRunner = (function () {
   let quizDocument = document;
   let generation = 0;
   let parseWaitSince = 0;
+  let autoSubmitted = false;
+  let continuedFeedback = false;
 
   function publish() {
     if (hooks.onUpdate) {
@@ -94,6 +96,8 @@ const QuizRunner = (function () {
     S.lastHash = '';
     S.applied = false;
     S.submitted = false;
+    autoSubmitted = false;
+    continuedFeedback = false;
     S.startedAt = Date.now();
     missingStreak = 0;
     handling = false;
@@ -133,6 +137,13 @@ const QuizRunner = (function () {
     }
 
     missingStreak = 0;
+    if (S.phase === PHASE.submitted && autoSubmitted && !continuedFeedback) {
+      const continuation = SEL.quizContinueButton.map(selector => root.querySelector(selector)).find(button => button && Dom.isVisible(button));
+      if (continuation) {
+        continuedFeedback = Dom.click(continuation);
+        if (continuedFeedback) return;
+      }
+    }
     if ([PHASE.suggested, PHASE.manual, PHASE.submitted].includes(S.phase)) {
       const next = QuizModel.parse(quizDocument);
       if (!next.ok || next.hash === S.lastHash) return;
@@ -181,6 +192,12 @@ const QuizRunner = (function () {
       S.error = '';
 
       const nativeVision=!!window.__cxHost;
+      if (nativeVision && Config.get('quizGateEnabled') !== true) {
+        S.phase = PHASE.manual;
+        S.error = '已检测到视频弹题，自动做题未开启';
+        publish();
+        return;
+      }
       const cfg = nativeVision ? QuizVision.readConfig() : Llm.readConfig();
       if (!cfg.enabled) {
         S.phase = PHASE.manual;
@@ -201,7 +218,10 @@ const QuizRunner = (function () {
         if(!image?.ok)throw new Error(image?.reason||'视频题目截图失败');
         if (!running || token !== generation || QuizModel.parse(quizDocument).hash !== question.hash) return;
         const response=await QuizVision.ask(image.dataUrl,questionId,question.options.map(o=>o.letter));
-        result=response.ok?{ok:true,payload:{letters:response.answers,confidence:0,uncertain:false}}:response;
+        if(response.ok){
+          const checked=QuizModel.validateAnswer(question,{answer:response.answers,confidence:0,uncertain:false});
+          result=checked.ok?{ok:true,payload:checked}:{ok:false,error:checked.errors.join('；')};
+        }else result=response;
       }else result=await Llm.ask(question);
       if(!running || token!==generation)return;
       if(QuizModel.parse(quizDocument).hash!==question.hash){S.phase=PHASE.detecting;return;}
@@ -225,9 +245,20 @@ const QuizRunner = (function () {
       );
       publish();
 
-      // 只勾选，不提交；提交永远需要用户点击
       if (Config.get('quizAutoApply') === true) {
         applySuggestion({ silent: true });
+      }
+      if (nativeVision && Config.get('quizAutoSubmit') === true && S.applied) {
+        const selected = new Set(S.suggestion.letters);
+        const options = QuizModel.parse(quizDocument).options;
+        const verified = options.length === S.question.options.length && options.every(option =>
+          QuizModel.isChecked(option) === selected.has(option.letter));
+        if (verified) autoSubmitted = submit();
+        if (!autoSubmitted) {
+          S.phase = PHASE.manual;
+          S.error = '未能确认视频弹题的勾选或提交按钮，请在网页检查';
+          publish();
+        }
       }
     } catch (e) {
       if (!running || token !== generation) return;
@@ -253,14 +284,14 @@ const QuizRunner = (function () {
     let clicked = 0;
 
     for (const option of S.question.options) {
-      if (!letters.has(option.letter)) continue;
+      if (!letters.has(option.letter) || QuizModel.isChecked(option) === true) continue;
       const target = option.input || option.box;
       if (!target) continue;
       if (Dom.click(target)) clicked++;
     }
 
-    S.applied = clicked > 0;
-    Log.info('已应用建议（勾选 ' + clicked + ' 项），提交仍需你确认');
+    S.applied = clicked > 0 || S.question.options.some(option => letters.has(option.letter) && QuizModel.isChecked(option) === true);
+    Log.info('已应用建议（勾选 ' + clicked + ' 项）');
     publish();
     return S.applied;
   }
@@ -277,11 +308,12 @@ const QuizRunner = (function () {
     }
 
     const root = S.question.root;
+    if (!root?.isConnected || QuizModel.parse(quizDocument).hash !== S.question.hash) return false;
     let button = null;
     for (const selector of SEL.quizSubmitButton) {
       try {
         const found = root ? root.querySelector(selector) : quizDocument.querySelector(selector);
-        if (found) {
+        if (found && !found.disabled && found.getAttribute('aria-disabled') !== 'true') {
           button = found;
           break;
         }
