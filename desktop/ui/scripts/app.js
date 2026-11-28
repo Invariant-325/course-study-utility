@@ -15,6 +15,8 @@
   // ---------------- 运行时数据（由真实 IPC 填充） ----------------
   let COURSES = [];
   let selectedCourse = '';
+  let openingCourse = false;
+  let overviewRequest = 0;
   let PROFILE={name:'',avatar:''};
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   let CHAPTERS = [];
@@ -394,9 +396,13 @@ function bindAccount() {
         const counter = $('#courseCount'); if (counter) counter.textContent = String(COURSES.length);
       }
     }
+    if (openingCourse) return;
+    const request = ++overviewRequest;
+    const course = selectedCourse;
     try {
       const r = await App.courseOverview();
       const d = r && r.ok ? r.data : null;
+      if (request !== overviewRequest || course !== selectedCourse || (r?.courseId && r.courseId !== course)) return;
       if (!d || !d.ok) return;
       const items = Array.isArray(d.items) ? d.items : [];
       const heading=document.querySelector('.page[data-page="workspace"] h1');if(heading)heading.textContent=COURSES.find(c=>c.id===selectedCourse)?.name||'当前课程';
@@ -404,6 +410,8 @@ function bindAccount() {
       const sum=d.summary||(knownItems?{done:items.filter(i=>i.pending===0).length,total:items.length,unit:'chapters'}:{});
       if(selectedCourse&&sum.total>0){const course=COURSES.find(c=>c.id===selectedCourse);if(course)Object.assign(course,{done:sum.done,total:sum.total,unit:sum.unit,state:sum.done>=sum.total?'done':sum.done>0?'doing':'selected'});}
       const cursor = d.cursor || {};
+      const activeChapter = d.progress?.items?.find(item => item.active);
+      const activeChapterId = d.activeChapterId || activeChapter?.chapterId;
       const total = Number(sum.total) || items.length;
       const done = Number(sum.done) || 0;
 
@@ -413,7 +421,9 @@ function bindAccount() {
         name: String(it.title || '').replace(/\s*\d+\s*个待完成\s*$/, '').trim() || '(未命名章节)',
         state:it.resourceKind&&it.hasQuiz===false?(it.complete===true||it.pending===0?'done':it.pending>0?'todo':'unknown'):it.complete===true||it.pending===0?'done':it.videoDone===true&&it.quizDone===false?'video':it.videoDone===false&&it.quizDone===true?'quiz':it.completed>0?'partial':it.pending>0?'todo':'unknown',
         pending:it.pending??null,
-        current: cursor.jobTitle ? it.title.indexOf(String(cursor.jobTitle).slice(0, 12)) >= 0 : false,
+        current: activeChapterId ? it.chapterId === activeChapterId
+          : activeChapter?.title ? it.title === activeChapter.title
+          : !!cursor.jobTitle && it.title.includes(String(cursor.jobTitle).slice(0, 12)),
       }));
 
       if (!App.coursesList) COURSES = [
@@ -702,15 +712,29 @@ function bindAccount() {
   }
 
   async function selectCourse(id) {
-    if (!App?.courseOpen) return;
-    selectedCourse = id;renderCourses();renderSideCourses();CHAPTERS=[];RUNNER={mounted:false,snap:{}};renderChapters();
-    const selected=COURSES.find(c=>c.id===id);if($('#ctxCourse'))$('#ctxCourse').textContent=selected?.name || '课程';
-    goto('workspace'); snack('正在打开课程…');
+    if (!App?.courseOpen || openingCourse) return;
+    openingCourse = true;
+    overviewRequest++;
+    snack('正在打开课程…');
     try {
-      const r=await App.courseOpen(id);
-      if (!r?.ok) { snack(r?.error || '课程打开失败'); return; }
-      await loadCourses();renderChapters();renderQueue();await loadRunnerState();await pollCourseStatus();
-    } catch(e) {snack('课程打开失败：'+e.message);}
+      const result = await App.courseOpen(id);
+      if (!result?.ok) { snack(result?.error || '课程打开失败'); return; }
+      selectedCourse = id;
+      CHAPTERS = [];
+      RUNNER = {mounted:false,snap:{}};
+      renderCourses(); renderSideCourses(); renderChapters();
+      const selected = COURSES.find(course => course.id === id);
+      if ($('#ctxCourse')) $('#ctxCourse').textContent = selected?.name || '课程';
+      const heading = document.querySelector('.page[data-page="workspace"] h1');
+      if (heading) heading.textContent = selected?.name || '当前课程';
+      goto('workspace');
+    } catch (error) {
+      snack('课程打开失败：' + error.message);
+      return;
+    } finally {
+      openingCourse = false;
+    }
+    await loadCourses(); renderChapters(); renderQueue(); await loadRunnerState(); await pollCourseStatus();
   }
   let liveRefreshPromise=null;
   function refreshLiveOverview(){if(!liveRefreshPromise)liveRefreshPromise=loadCourses().then(()=>{renderCourses();renderSideCourses();renderChapters();renderQueue();}).finally(()=>{liveRefreshPromise=null;});return liveRefreshPromise;}

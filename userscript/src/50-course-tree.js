@@ -14,23 +14,20 @@ const CourseTree = (function () {
   let freshCatalog={url:'',at:0,counts:new Map(),summary:null},refreshing=null,lastAttempt={url:'',at:0};
   const visitedCatalog=new Set();
   function chapterName(el) {
-    const label = queryFirst(el, SEL.catalogNameNode);
-    const title = label?.getAttribute('title');
-    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) {
-      const visibleNumber=Dom.textOf(label,160).match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
-      const titledNumber = /^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/.test(title.trim());
-      return visibleNumber && !titledNumber ? visibleNumber[0]+' '+title.trim() : title.trim();
-    }
-    const copy = (label || el).cloneNode(true);
-    for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
-    return Dom.textOf(copy,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();
+    return catalogRowTitle(el, value => value.replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/, '').trim()).slice(0, 240);
   }
+
+  function chapterKey(el) {
+    const id = catalogChapterId(el);
+    return id ? 'knowledge-' + id : chapterName(el);
+  }
+
   function resetTraversal(){visitedCatalog.clear();}
   async function refreshCatalog(force){
     if(typeof window.fetch!=='function'||typeof window.DOMParser!=='function')return {ok:false,reason:'unavailable'};
     if(refreshing)return refreshing;
     if(!force&&freshCatalog.url===location.href&&Date.now()-freshCatalog.at<30000)return {ok:true,cached:true};
-    const url=location.href,baseline=new Map(catalogEntries().items.map(el=>[chapterName(el),JSON.stringify(readChapterProgress(el))]));
+    const url=location.href,baseline=new Map(catalogEntries().items.map(el=>[chapterKey(el),JSON.stringify(readChapterProgress(el))]));
     if(!force&&lastAttempt.url===url&&Date.now()-lastAttempt.at<30000)return {ok:false,reason:'cooldown'};
     lastAttempt={url,at:Date.now()};
     refreshing=(async()=>{const controller=new window.AbortController();const timer=setTimeout(()=>controller.abort(),6000);
@@ -41,7 +38,7 @@ const CourseTree = (function () {
         const nodes=[...doc.querySelectorAll('.posCatalog_select')].filter(el=>!el.classList.contains(SEL.firstLayerClass));
         if(!nodes.length)return {ok:false,reason:'no-fresh-catalog'};
         const counts=new Map();
-        for(const el of nodes){const value=readChapterProgress(el);if(value.pending!==null)counts.set(chapterName(el),value.pending);}
+        for(const el of nodes){const value=readChapterProgress(el);if(value.pending!==null)counts.set(chapterKey(el),value.pending);}
         if(location.href!==url)return {ok:false,reason:'navigation'};
         const walker=doc.createTreeWalker(doc.body,4),parts=[];while(walker.nextNode())parts.push(walker.currentNode.nodeValue);
         const sum=parts.join(' ').match(/已完成任务点\s*[:：]?\s*(\d+)\s*\/\s*(\d+)/);
@@ -446,22 +443,29 @@ const CourseTree = (function () {
           return true;
         }
       });
-      const items = leaf.length ? leaf : all;
+      const ids = new Set();
+      const items = (leaf.length ? leaf : all).filter(el => {
+        const id = catalogChapterId(el);
+        if (!id) return true;
+        if (ids.has(id)) return false;
+        ids.add(id);
+        return true;
+      });
       return { root: root, items: items, all: all, rootSelector: rootSelector };
     }
     return { root: null, items: [], all: [], rootSelector: null };
   }
 
   // ---------- 目录层完成度 ----------
-  function readCatalogPending(itemEl) {
+  function readCatalogPending(itemEl, live = readChapterProgress(itemEl)) {
     if (!itemEl) return null;
-    const live=readChapterProgress(itemEl),name=chapterName(itemEl);
+    const name=chapterKey(itemEl);
     // A later DOM mutation is newer than a fetched snapshot. Zero on screen always wins.
     if(live.pending===0)return 0;
     if(freshCatalog.url===location.href&&Date.now()-freshCatalog.at<45000&&freshCatalog.counts.has(name)&&freshCatalog.baseline?.get(name)===JSON.stringify(live))return freshCatalog.counts.get(name);
     return live.pending;
   }
-  function readCatalogState(itemEl){const live=readChapterProgress(itemEl),pending=readCatalogPending(itemEl);return {...live,pending,complete:pending===0?true:pending>0?false:null};}
+  function readCatalogState(itemEl){const live=readChapterProgress(itemEl),pending=readCatalogPending(itemEl,live);return {...live,pending,complete:pending===0?true:pending>0?false:null};}
 
   function isFirstLayer(el) {
     try {
@@ -484,20 +488,16 @@ const CourseTree = (function () {
 
   // 汇总目录层进度。
   // 章级(firstLayer) 与叶子节点分开统计，未知计数单独记录，避免重复统计与误判完成。
-  function catalogProgress() {
-    const catalog = catalogEntries();
+  function catalogProgress(catalog = catalogEntries(), states = new Map()) {
     const leafItems = [];
-    let firstLayerCount = 0;
-
-    for (const el of catalog.all || catalog.items) {
-      if (isFirstLayer(el)) {
-        firstLayerCount++;
-        continue;
-      }
+    const firstLayerCount = (catalog.all || []).filter(isFirstLayer).length;
+    for (const el of catalog.items) {
+      if (isFirstLayer(el)) continue;
       leafItems.push({
+        chapterId: catalogChapterId(el),
         title:chapterName(el),
         text: Dom.textOf(el, 48),
-        pending: readCatalogPending(el),
+        pending: states.has(el) ? states.get(el).pending : readCatalogPending(el),
         active: isActiveItem(el),
       });
     }
@@ -585,15 +585,15 @@ const CourseTree = (function () {
     }
     if (activeIndex < 0) return { ok: false, reason: 'no-active-item' };
 
-    visitedCatalog.add(chapterName(catalog.items[activeIndex]));
+    visitedCatalog.add(chapterKey(catalog.items[activeIndex]));
     const strategy=typeof Config==='undefined'?'sequential':Config.get('studyStrategy');
     const order=strategy==='auto'||strategy==='quiz-first'||strategy==='quiz-only'
       ? catalog.items.map((_,i)=>i) : [...catalog.items.keys()].slice(activeIndex+1).concat([...catalog.items.keys()].slice(0,activeIndex));
-    const unvisited=order.filter(i=>i!==activeIndex&&!visitedCatalog.has(chapterName(catalog.items[i])));
+    const unvisited=order.filter(i=>i!==activeIndex&&!visitedCatalog.has(chapterKey(catalog.items[i])));
     let nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])>0);
     if(nextIndex===undefined&&inspectUnknown)nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])===null);
     const next=nextIndex===undefined?null:catalog.items[nextIndex];
-    if(!next)return {ok:false,reason:catalog.items.some(el=>readCatalogPending(el)===null&&!visitedCatalog.has(chapterName(el)))?'unverified-catalog':'all-complete'};
+    if(!next)return {ok:false,reason:catalog.items.some(el=>readCatalogPending(el)===null&&!visitedCatalog.has(chapterKey(el)))?'unverified-catalog':'all-complete'};
 
     const target = queryFirst(next, SEL.catalogNameNode) || next;
     const title = Dom.textOf(next, 40);
@@ -653,6 +653,20 @@ const CourseTree = (function () {
 
   return {
     activeCatalogEntry,
+    activeCatalogIdentity(){const active=activeCatalogEntry();return active?chapterKey(active):'';},
+    readCatalogSnapshot(){
+      const catalog = catalogEntries();
+      const states = new Map(catalog.items.map(el => [el, readCatalogState(el)]));
+      const items = catalog.items.map(el => {
+        const title = chapterName(el);
+        const chapterId = catalogChapterId(el);
+        return {title,chapterId,...(chapterId?{key:chapterKey(el)}:{}),...states.get(el)};
+      });
+      const progress = catalogProgress(catalog, states);
+      return {items, progress, summary:readCatalogSummary(),
+        activeChapterId:progress.items.find(item=>item.active)?.chapterId || '',
+        tabs:readTaskTabs(), jobs:enumerate().map(({type,state})=>({type,state}))};
+    },
     activeCatalogKey(){const active=activeCatalogEntry();return active?chapterName(active):'';},
     refreshCatalog,resetTraversal,currentCatalogComplete,selectFirstIncomplete,chapterName,
     enumerate,

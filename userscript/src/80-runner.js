@@ -15,6 +15,7 @@ const Runner = (function () {
     currentJob: null,
     currentTitle: '',
     boundCatalog: '',
+    quizContext: null,
     handledWork:new Set(),
     playedCount: 0, // 真正开始播放过的次数
     confirmedCount: 0, // 平台确认完成的次数
@@ -58,6 +59,45 @@ const Runner = (function () {
 
   function isStale(token) {
     return token !== R.runToken;
+  }
+
+  function activeChapterIdentity() {
+    return CourseTree.activeCatalogIdentity?.() || CourseTree.activeCatalogKey?.() ||
+      CourseTree.catalogProgress().items.find(item => item.active)?.text || '';
+  }
+
+  function chapterChanged(chapter) {
+    const active = chapter && activeChapterIdentity();
+    return !!active && chapter !== active;
+  }
+
+  function quizDocumentAttached(doc) {
+    let view = doc?.defaultView;
+    if (!view) return false;
+    try {
+      for (; view !== window && view !== view.parent; view = view.parent) {
+        if (!view.frameElement?.isConnected || view.frameElement.contentDocument !== view.document) return false;
+      }
+      return view === window;
+    } catch {
+      return false;
+    }
+  }
+
+  function reconcilePlayback() {
+    if (!R.running) return;
+    const state = sm.state();
+    const quiz = R.quizContext;
+    const video = VideoCtl.current();
+    const abandonedQuiz = quiz && (chapterChanged(quiz.chapter) || !quizDocumentAttached(quiz.doc));
+    const abandonedVideo = state === 'playing' && (chapterChanged(R.boundCatalog) || video?.isConnected === false);
+    if (!abandonedQuiz && !abandonedVideo) return;
+    R.runToken++;
+    R.running = false;
+    stopQuiz();
+    stopAll();
+    sm.go('stopped', 'manual-chapter-change');
+    publish();
   }
 
   function snapshot() {
@@ -425,7 +465,7 @@ const Runner = (function () {
   async function playJob(job, token, options) {
     const opts = options || {};
     if (isStale(token) || !job) return;
-    R.boundCatalog=CourseTree.activeCatalogKey?.()||CourseTree.catalogProgress().items.find(i=>i.active)?.text||'';
+    R.boundCatalog = activeChapterIdentity();
     R.currentJob = job;
     R.currentTitle = job.title;
     if (sm.state() !== 'locating') sm.go('locating', 'job-selected');
@@ -475,9 +515,10 @@ const Runner = (function () {
     });
     bindMediaSignals(video);
     watchVideoQuiz(video, token);
+    if (handleVisibleQuiz(token, video)) return;
 
     const result = await VideoCtl.play(video);
-    if (isStale(token)) return;
+    if (isStale(token) || sm.state() === 'quizWait') return;
 
     if (!result.ok) {
       R.playRejectCount++;
@@ -864,6 +905,7 @@ const Runner = (function () {
     }
     R.currentJob = null;
     R.currentTitle = '';
+    R.boundCatalog = '';
     await locateAndPlay(token, null);
   }
 
@@ -959,6 +1001,8 @@ const Runner = (function () {
   function watchVideoQuiz(video, token) {
     if (typeof QuizRunner === 'undefined') return;
     const check = () => {
+      if (isStale(token)) return;
+      reconcilePlayback();
       if(!isStale(token)&&sm.state()==='quizWait'&&!video.paused&&PauseClassifier.findQuizRoot(video.ownerDocument)){
         video.pause();
         return;
@@ -1067,6 +1111,8 @@ const Runner = (function () {
   // ---------------- 弹题流程（阶段 D1）----------------
   function startQuiz(token, quizDocument) {
     if (typeof QuizRunner === 'undefined') return;
+    const context = { doc: quizDocument, chapter: activeChapterIdentity() };
+    R.quizContext = context;
     QuizRunner.setHooks({
       onUpdate: function () {
         publish();
@@ -1075,13 +1121,20 @@ const Runner = (function () {
         resumeAfterQuiz(token, reason);
       },
     });
-    QuizRunner.start(quizDocument);
+    QuizRunner.start(quizDocument, () => {
+      if (isStale(token) || R.quizContext !== context) return false;
+      reconcilePlayback();
+      return !isStale(token) && R.quizContext === context;
+    });
   }
 
   // 弹题结束后重新检查播放器与任务状态，再继续播放
   function resumeAfterQuiz(token, reason) {
     if (isStale(token)) return;
     if (sm.state() !== 'quizWait') return;
+    reconcilePlayback();
+    if (isStale(token)) return;
+    R.quizContext = null;
 
     Log.info('弹题流程结束（' + (reason || 'resolved') + '），重新检查播放器');
     R.runToken++;
@@ -1101,12 +1154,14 @@ const Runner = (function () {
       }
       await locateAndPlay(next, R.currentJob ? R.currentJob.id : null);
     })().catch(function (e) {
+      if (isStale(next)) return;
       Log.error('弹题后恢复失败：' + (e && e.message));
       block('弹题后恢复失败：' + (e && e.message));
     });
   }
 
   function stopQuiz() {
+    R.quizContext = null;
     try {if(typeof QuizRunner!=='undefined')QuizRunner.stop();}catch{}
     try {if(typeof ChapterQuizRunner!=='undefined')ChapterQuizRunner.stop();}catch{}
   }
@@ -1178,6 +1233,7 @@ const Runner = (function () {
     R.lastError = '';
     R.currentJob = null;
     R.currentTitle = '';
+    R.boundCatalog = '';
     R.awaitingTries = 0;
     R.completion = null;
     R.pendingConfirm = new Set(Config.readPending());
@@ -1235,6 +1291,9 @@ const Runner = (function () {
   }
 
   function resume() {
+    const tokenBefore = R.runToken;
+    reconcilePlayback();
+    if (isStale(tokenBefore)) return false;
     const state = sm.state();
 
     if (state === 'quizWait') {
@@ -1456,6 +1515,7 @@ const Runner = (function () {
       const result=force&&typeof CourseTree.refreshCatalog==='function'?await CourseTree.refreshCatalog(true):{ok:live.ok,source:'live-catalog'};
       if(!force&&typeof CourseTree.refreshCatalog==='function')CourseTree.refreshCatalog(false).catch(()=>{});
       if(!isStale(token)&&R.running&&sm.state()==='needsReview'&&R.reviewCatalogSignature!==JSON.stringify(CourseTree.catalogProgress().items)){resume();return result;}
+      if (!isStale(token)) reconcilePlayback();
       if(handleVisibleQuiz(token, VideoCtl.current()))return result;
       if(!['live','reading'].includes(R.currentJob?.type)&&!isStale(token)&&R.running&&sm.state()==='playing'&&Config.get('advanceOnPlatformComplete')!==false&&(CourseTree.currentCatalogComplete?.()||(R.currentJob?.container?.isConnected&&CourseTree.readJobState(R.currentJob.container).state==='finished'))){
         const video=VideoCtl.current();stopWatchdog();VideoCtl.detach();if(video)video.pause();
@@ -1463,14 +1523,7 @@ const Runner = (function () {
       }
       return result;
     },
-    reconcilePlayback(){
-      if(!R.running||sm.state()!=='playing')return;
-      const active=CourseTree.activeCatalogKey?.()||CourseTree.catalogProgress().items.find(i=>i.active)?.text||'';
-      const video=VideoCtl.current();
-      if((video&&video.isConnected===false)||(R.boundCatalog&&active&&R.boundCatalog!==active)){
-        R.runToken++;R.running=false;stopAll();sm.go('stopped','manual-chapter-change');publish();
-      }
-    },
+    reconcilePlayback,
     diagnose,
     snapshot,
     evaluateCompletion,

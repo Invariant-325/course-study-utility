@@ -1,22 +1,5 @@
-const {readChapterProgress,readPlatformHtml,catalogRequestUrl}=require('./catalog-progress.cjs');
+const {readChapterProgress,readPlatformHtml,catalogRequestUrl,catalogChapterId,catalogRowTitle}=require('./catalog-progress.cjs');
 const {cleanChapterTitle} = require('./chapter-title.cjs');
-
-function catalogChapterId(node) {
-  if (!node) return '';
-  const explicit = node.getAttribute('data-knowledge-id');
-  if (/^\d+$/.test(explicit || '')) return explicit;
-  return /^cur(\d+)$/.exec(node.id)?.[1] || '';
-}
-
-function catalogRowTitle(node, clean, fallback = '') {
-  const label = node.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,.chapter_name,.chapter-name');
-  const normalize = value => clean(String(value || '').replace(/\s+/g,' ').trim().replace(/^\d+\s+(?=\d+[.．]\d+)/,''));
-  const visible = normalize(label?.textContent || node.textContent);
-  const title = normalize(label?.getAttribute('title') || fallback);
-  const number = visible.match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
-  if (!title) return visible;
-  return number && !/^\d+(?:[.．]\d+)+/.test(title) ? number[0]+' '+title : title;
-}
 
 // Runs in each platform frame, including the course landing page before the
 // userscript mounts. Click existing DOM controls; never synthesize signed URLs.

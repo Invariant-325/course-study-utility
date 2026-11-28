@@ -4,7 +4,7 @@
 // 流程：检测 → 解析 → 请求模型 → 展示建议 → 用户确认勾选 → 用户提交 → 等题目消失 → 交还播放
 //
 // 安全与成本约束：
-//   - 只用 MutationObserver + 低频兜底检查，不截图、不持续调模型
+//   - 使用 MutationObserver 与低频检查，桌面端仅截取当前题目
 //   - 同一题目 hash 只请求一次（Llm 内部缓存 + 本模块 lastHash 双重去重）
 //   - 桌面端自动提交需启用对应设置，并确认页面实际选中了模型返回的选项
 //   - 无法识别 / 请求失败 → 进入 manual，不重试、不猜
@@ -40,6 +40,7 @@ const QuizRunner = (function () {
   let running = false;
   let handling = false;
   let quizDocument = document;
+  let contextIsCurrent = () => true;
   let generation = 0;
   let parseWaitSince = 0;
   let autoSubmitted = false;
@@ -122,9 +123,19 @@ const QuizRunner = (function () {
     }
   }
 
+  function isCurrent(token = generation) {
+    return running && token === generation && contextIsCurrent();
+  }
+
+  function questionIsCurrent(question, token) {
+    if (!isCurrent(token)) return false;
+    const current = QuizModel.parse(quizDocument);
+    return current.ok && current.root === question.root && current.hash === question.hash;
+  }
+
   // ---------- 检测 ----------
   function detectAndHandle() {
-    if (!running || handling) return;
+    if (!isCurrent() || handling) return;
     const root = QuizModel.findRoot(quizDocument);
 
     if (!root) {
@@ -192,6 +203,8 @@ const QuizRunner = (function () {
       S.applied = false;
       S.submitted = false;
       S.error = '';
+      autoSubmitted = false;
+      continuedFeedback = false;
 
       const nativeVision=!!window.__cxHost;
       if (nativeVision && Config.get('quizGateEnabled') !== true) {
@@ -217,20 +230,19 @@ const QuizRunner = (function () {
       if(nativeVision){
         const questionId='video-quiz:'+question.hash;
         let image=await window.__cxHost.captureQuestion({questionId});
-        if(!image?.ok && running && token===generation && QuizModel.parse(quizDocument).hash===question.hash){
-          image=await window.__cxHost.captureQuestion({questionId,minWidth:1600});
+        if (!questionIsCurrent(question, token)) return discardResult(token);
+        if (!image?.ok) {
+          image = await window.__cxHost.captureQuestion({questionId,minWidth:1600});
+          if (!questionIsCurrent(question, token)) return discardResult(token);
         }
         if(!image?.ok){console.info('CX_PLAYBACK quiz-capture-unavailable');throw new Error(image?.reason||'视频题目截图失败');}
-        if (!running || token !== generation || QuizModel.parse(quizDocument).hash !== question.hash) return;
         const response=await QuizVision.ask(image.dataUrl,questionId,question.options.map(o=>o.letter));
         if(response.ok){
           const checked=QuizModel.validateAnswer(question,{answer:response.answers,confidence:0,uncertain:false});
           result=checked.ok?{ok:true,payload:checked}:{ok:false,error:checked.errors.join('；')};
         }else result=response;
       }else result=await Llm.ask(question);
-      if(!running || token!==generation)return;
-      if(QuizModel.parse(quizDocument).hash!==question.hash){S.phase=PHASE.detecting;return;}
-      if (!running) return;
+      if (!questionIsCurrent(question, token)) return discardResult(token);
 
       if (!result.ok) {
         S.phase = PHASE.manual;
@@ -253,7 +265,7 @@ const QuizRunner = (function () {
       if (Config.get('quizAutoApply') === true) {
         applySuggestion({ silent: true });
       }
-      if (nativeVision && Config.get('quizAutoSubmit') === true && S.applied) {
+      if (nativeVision && Config.get('quizAutoSubmit') === true && S.applied && questionIsCurrent(question, token)) {
         const selected = new Set(S.suggestion.letters);
         const options = QuizModel.parse(quizDocument).options;
         const verified = options.length === S.question.options.length && options.every(option =>
@@ -266,7 +278,8 @@ const QuizRunner = (function () {
         }
       }
     } catch (e) {
-      if (!running || token !== generation) return;
+      if (!isCurrent(token)) return;
+      if (S.question && !questionIsCurrent(S.question, token)) return discardResult(token);
       S.phase = PHASE.manual;
       S.error = '弹题处理异常：' + (e && e.message);
       Log.error(S.error);
@@ -274,6 +287,13 @@ const QuizRunner = (function () {
     } finally {
       if (token === generation) handling = false;
     }
+  }
+
+  function discardResult(token) {
+    if (!isCurrent(token)) return;
+    resetState();
+    S.phase = PHASE.detecting;
+    publish();
   }
 
   // ---------- 应用建议（仅勾选）----------
@@ -284,18 +304,21 @@ const QuizRunner = (function () {
       return false;
     }
 
-    if (!S.question.root?.isConnected || QuizModel.parse(quizDocument).hash !== S.question.hash) return false;
+    if (!questionIsCurrent(S.question)) return false;
     const letters = new Set(S.suggestion.letters);
     let clicked = 0;
 
-    for (const option of S.question.options) {
+    const question = S.question;
+    for (const option of QuizModel.parse(quizDocument).options) {
+      if (!questionIsCurrent(question)) return false;
       if (!letters.has(option.letter) || QuizModel.isChecked(option) === true) continue;
       const target = option.input || option.box;
       if (!target) continue;
       if (Dom.click(target)) clicked++;
     }
 
-    S.applied = clicked > 0 || S.question.options.some(option => letters.has(option.letter) && QuizModel.isChecked(option) === true);
+    if (!questionIsCurrent(question)) return false;
+    S.applied = QuizModel.parse(quizDocument).options.some(option => letters.has(option.letter) && QuizModel.isChecked(option) === true);
     Log.info('已应用建议（勾选 ' + clicked + ' 项）');
     publish();
     return S.applied;
@@ -313,7 +336,7 @@ const QuizRunner = (function () {
     }
 
     const root = S.question.root;
-    if (!root?.isConnected || QuizModel.parse(quizDocument).hash !== S.question.hash) return false;
+    if (!questionIsCurrent(S.question)) return false;
     let button = null;
     for (const selector of SEL.quizSubmitButton) {
       try {
@@ -328,8 +351,6 @@ const QuizRunner = (function () {
     }
     if (!button) {
       // 视频弹题不一定有独立提交按钮（勾选即生效），此时不强行点击
-      S.submitted = true;
-      S.phase = PHASE.submitted;
       Log.warn('未找到提交按钮：该题型可能勾选即生效，请确认后手动继续');
       publish();
       return false;
@@ -372,10 +393,11 @@ const QuizRunner = (function () {
   }
 
   // ---------- 生命周期 ----------
-  function start(doc = document) {
+  function start(doc = document, isActive = () => true) {
     if (running) return false;
     generation++;
     quizDocument = doc;
+    contextIsCurrent = isActive;
     parseWaitSince = 0;
     resetState();
     running = true;

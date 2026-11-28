@@ -785,22 +785,45 @@ const Dom = (function () {
 // ===========================================================================
 // One DOM reader for the landing catalog, learning catalog and desktop overview.
 // Only explicit platform labels/counts are completion evidence.
+function catalogChapterId(node) {
+  if (!node) return '';
+  const explicit = node.getAttribute('data-knowledge-id');
+  if (/^\d+$/.test(explicit || '')) return explicit;
+  return /^cur(\d+)$/.exec(node.id)?.[1] || '';
+}
+
+function catalogRowTitle(node, clean = value => value, fallback = '') {
+  const label = node.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,.chapter_name,.chapter-name') || node.querySelector('span[title]');
+  const normalize = value => clean(String(value || '').replace(/\s+/g,' ').trim().replace(/^\d+\s+(?=\d+[.．]\d+)/,''));
+  const copy = (label || node).cloneNode(true);
+  for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
+  const visible = normalize(copy.textContent);
+  const title = normalize(label?.getAttribute('title') || fallback);
+  const number = visible.match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
+  if (!title || /^(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?$/.test(title)) return visible;
+  return number && !/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/.test(title) ? number[0]+' '+title : title;
+}
+
 function readChapterProgress(node) {
  const norm=s=>String(s||'').replace(/\s+/g,' ').trim();
  const content=norm(node?.textContent);
  const marked=[node,...(node?.querySelectorAll('[title],[aria-label],[data-pending],[data-unfinished],.catalog_points,.chapter_points,.chapter-status,.catalog_state,.chapter-state,.icon_Completed,.catalog_points_done,.catalog_finish,.chapter-complete,.icon-complete,.icon_completed')||[])];
  const hints=marked.flatMap(e=>[e.getAttribute?.('aria-label'),e.getAttribute?.('title')]).filter(Boolean).map(norm);
- const values=[...hints,content];let pending=null,total=null,completed=null;
+ const tips=[...(node?.querySelectorAll('.prevHoverTips')||[])].map(e=>norm(e.textContent));
+ const values=[...hints,...tips,content];
+ const numericBadge='.catalog_points,.chapter_points,.catalog_points_yi,.catalog_points_yi .orangeNew';
+ const statuses=[...(node?.querySelectorAll(numericBadge+',.chapter-status,.catalog_state,.chapter-state,[data-pending],[aria-label],[title]')||[])];
+ const numeric=statuses.find(e=>e.matches(numericBadge)&&/^\d+$/.test(norm(e.textContent)));
+ let pending=null,total=null,completed=null;
  for(const e of marked)for(const attr of ['data-pending','data-unfinished']){const value=e.getAttribute?.(attr);if(value!==null&&value!==undefined&&/^\d+$/.test(value))pending=Number(value);}
- for(const value of values){
+ for(const [index,value] of values.entries()){
+  // Adjacent badge and tooltip digits can join into one number in textContent.
+  if(index===values.length-1&&pending===null&&numeric)pending=Number(norm(numeric.textContent));
   const count=value.match(/(\d+)\s*个\s*(?:待完成|未完成)(?:任务点)?|(?:待完成|未完成)(?:任务点)?\s*[:：]\s*(\d+)/);
   if(count&&pending===null)pending=Number(count[1]??count[2]);
   const ratio=value.match(/(?:已完成任务点|已完成|任务点)\s*[:：]?\s*(\d+)\s*[/／]\s*(\d+)/);
   if(ratio&&Number(ratio[1])<=Number(ratio[2])){completed=Number(ratio[1]);total=Number(ratio[2]);if(pending===null)pending=total-completed;}
  }
- const numericBadge='.catalog_points,.chapter_points,.catalog_points_yi,.catalog_points_yi .orangeNew';
- const statuses=[...(node?.querySelectorAll(numericBadge+',.chapter-status,.catalog_state,.chapter-state,[data-pending],[aria-label],[title]')||[])];
- if(pending===null){const numeric=statuses.find(e=>e.matches(numericBadge)&&/^\d+$/.test(norm(e.textContent)));if(numeric)pending=Number(norm(numeric.textContent));}
  const completeMarker=marked.some(e=>e.matches?.('.icon_Completed,.catalog_points_done,.catalog_finish,.chapter-complete,.icon-complete,.icon_completed'))||[...hints,...statuses.map(e=>norm(e.textContent))].some(s=>/^(?:已完成(?:任务点)?|全部完成|任务点已完成)$/.test(s));
  if(completeMarker&&pending===null)pending=0;
  const kindDone=kind=>{for(const value of values){const m=value.match(kind==='video'?/(?:课程视频|视频)(?:任务)?\s*[:：]?\s*(未完成|待完成|已完成)/:/(?:章节测验|章节习题|习题|测验)(?:任务)?\s*[:：]?\s*(未完成|待完成|已完成)/);if(m)return m[1]==='已完成';}return null;};
@@ -808,7 +831,7 @@ function readChapterProgress(node) {
  if(pending===null&&videoDone!==null&&quizDone!==null)pending=Number(!videoDone)+Number(!quizDone);
  return {pending,total,completed,complete:pending===0?true:pending>0?false:null,videoDone,quizDone};
 }
-if(typeof module!=='undefined'&&module.exports)module.exports={readChapterProgress,readPlatformHtml,catalogRequestUrl};
+if(typeof module!=='undefined'&&module.exports)module.exports={readChapterProgress,readPlatformHtml,catalogRequestUrl,catalogChapterId,catalogRowTitle};
 
 // Reuse the platform's own observed directory request, including its original parameters.
 function catalogRequestUrl(){
@@ -847,23 +870,20 @@ const CourseTree = (function () {
   let freshCatalog={url:'',at:0,counts:new Map(),summary:null},refreshing=null,lastAttempt={url:'',at:0};
   const visitedCatalog=new Set();
   function chapterName(el) {
-    const label = queryFirst(el, SEL.catalogNameNode);
-    const title = label?.getAttribute('title');
-    if (title && !/^\s*(?:\d+\s*个)?(?:待完成|未完成|已完成)(?:任务点)?\s*$/.test(title)) {
-      const visibleNumber=Dom.textOf(label,160).match(/^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/);
-      const titledNumber = /^\d+(?:[.．]\d+)+(?=\s|[^\d.．])/.test(title.trim());
-      return visibleNumber && !titledNumber ? visibleNumber[0]+' '+title.trim() : title.trim();
-    }
-    const copy = (label || el).cloneNode(true);
-    for (const badge of copy.querySelectorAll('.catalog_points,.chapter_points,.catalog_points_yi,.orangeNew,.icon_Completed,.prevHoverTips')) badge.remove();
-    return Dom.textOf(copy,160).replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/,'').trim();
+    return catalogRowTitle(el, value => value.replace(/\s*\d+\s*个待完成(?:任务点)?\s*$/, '').trim()).slice(0, 240);
   }
+
+  function chapterKey(el) {
+    const id = catalogChapterId(el);
+    return id ? 'knowledge-' + id : chapterName(el);
+  }
+
   function resetTraversal(){visitedCatalog.clear();}
   async function refreshCatalog(force){
     if(typeof window.fetch!=='function'||typeof window.DOMParser!=='function')return {ok:false,reason:'unavailable'};
     if(refreshing)return refreshing;
     if(!force&&freshCatalog.url===location.href&&Date.now()-freshCatalog.at<30000)return {ok:true,cached:true};
-    const url=location.href,baseline=new Map(catalogEntries().items.map(el=>[chapterName(el),JSON.stringify(readChapterProgress(el))]));
+    const url=location.href,baseline=new Map(catalogEntries().items.map(el=>[chapterKey(el),JSON.stringify(readChapterProgress(el))]));
     if(!force&&lastAttempt.url===url&&Date.now()-lastAttempt.at<30000)return {ok:false,reason:'cooldown'};
     lastAttempt={url,at:Date.now()};
     refreshing=(async()=>{const controller=new window.AbortController();const timer=setTimeout(()=>controller.abort(),6000);
@@ -874,7 +894,7 @@ const CourseTree = (function () {
         const nodes=[...doc.querySelectorAll('.posCatalog_select')].filter(el=>!el.classList.contains(SEL.firstLayerClass));
         if(!nodes.length)return {ok:false,reason:'no-fresh-catalog'};
         const counts=new Map();
-        for(const el of nodes){const value=readChapterProgress(el);if(value.pending!==null)counts.set(chapterName(el),value.pending);}
+        for(const el of nodes){const value=readChapterProgress(el);if(value.pending!==null)counts.set(chapterKey(el),value.pending);}
         if(location.href!==url)return {ok:false,reason:'navigation'};
         const walker=doc.createTreeWalker(doc.body,4),parts=[];while(walker.nextNode())parts.push(walker.currentNode.nodeValue);
         const sum=parts.join(' ').match(/已完成任务点\s*[:：]?\s*(\d+)\s*\/\s*(\d+)/);
@@ -1279,22 +1299,29 @@ const CourseTree = (function () {
           return true;
         }
       });
-      const items = leaf.length ? leaf : all;
+      const ids = new Set();
+      const items = (leaf.length ? leaf : all).filter(el => {
+        const id = catalogChapterId(el);
+        if (!id) return true;
+        if (ids.has(id)) return false;
+        ids.add(id);
+        return true;
+      });
       return { root: root, items: items, all: all, rootSelector: rootSelector };
     }
     return { root: null, items: [], all: [], rootSelector: null };
   }
 
   // ---------- 目录层完成度 ----------
-  function readCatalogPending(itemEl) {
+  function readCatalogPending(itemEl, live = readChapterProgress(itemEl)) {
     if (!itemEl) return null;
-    const live=readChapterProgress(itemEl),name=chapterName(itemEl);
+    const name=chapterKey(itemEl);
     // A later DOM mutation is newer than a fetched snapshot. Zero on screen always wins.
     if(live.pending===0)return 0;
     if(freshCatalog.url===location.href&&Date.now()-freshCatalog.at<45000&&freshCatalog.counts.has(name)&&freshCatalog.baseline?.get(name)===JSON.stringify(live))return freshCatalog.counts.get(name);
     return live.pending;
   }
-  function readCatalogState(itemEl){const live=readChapterProgress(itemEl),pending=readCatalogPending(itemEl);return {...live,pending,complete:pending===0?true:pending>0?false:null};}
+  function readCatalogState(itemEl){const live=readChapterProgress(itemEl),pending=readCatalogPending(itemEl,live);return {...live,pending,complete:pending===0?true:pending>0?false:null};}
 
   function isFirstLayer(el) {
     try {
@@ -1317,20 +1344,16 @@ const CourseTree = (function () {
 
   // 汇总目录层进度。
   // 章级(firstLayer) 与叶子节点分开统计，未知计数单独记录，避免重复统计与误判完成。
-  function catalogProgress() {
-    const catalog = catalogEntries();
+  function catalogProgress(catalog = catalogEntries(), states = new Map()) {
     const leafItems = [];
-    let firstLayerCount = 0;
-
-    for (const el of catalog.all || catalog.items) {
-      if (isFirstLayer(el)) {
-        firstLayerCount++;
-        continue;
-      }
+    const firstLayerCount = (catalog.all || []).filter(isFirstLayer).length;
+    for (const el of catalog.items) {
+      if (isFirstLayer(el)) continue;
       leafItems.push({
+        chapterId: catalogChapterId(el),
         title:chapterName(el),
         text: Dom.textOf(el, 48),
-        pending: readCatalogPending(el),
+        pending: states.has(el) ? states.get(el).pending : readCatalogPending(el),
         active: isActiveItem(el),
       });
     }
@@ -1418,15 +1441,15 @@ const CourseTree = (function () {
     }
     if (activeIndex < 0) return { ok: false, reason: 'no-active-item' };
 
-    visitedCatalog.add(chapterName(catalog.items[activeIndex]));
+    visitedCatalog.add(chapterKey(catalog.items[activeIndex]));
     const strategy=typeof Config==='undefined'?'sequential':Config.get('studyStrategy');
     const order=strategy==='auto'||strategy==='quiz-first'||strategy==='quiz-only'
       ? catalog.items.map((_,i)=>i) : [...catalog.items.keys()].slice(activeIndex+1).concat([...catalog.items.keys()].slice(0,activeIndex));
-    const unvisited=order.filter(i=>i!==activeIndex&&!visitedCatalog.has(chapterName(catalog.items[i])));
+    const unvisited=order.filter(i=>i!==activeIndex&&!visitedCatalog.has(chapterKey(catalog.items[i])));
     let nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])>0);
     if(nextIndex===undefined&&inspectUnknown)nextIndex=unvisited.find(i=>readCatalogPending(catalog.items[i])===null);
     const next=nextIndex===undefined?null:catalog.items[nextIndex];
-    if(!next)return {ok:false,reason:catalog.items.some(el=>readCatalogPending(el)===null&&!visitedCatalog.has(chapterName(el)))?'unverified-catalog':'all-complete'};
+    if(!next)return {ok:false,reason:catalog.items.some(el=>readCatalogPending(el)===null&&!visitedCatalog.has(chapterKey(el)))?'unverified-catalog':'all-complete'};
 
     const target = queryFirst(next, SEL.catalogNameNode) || next;
     const title = Dom.textOf(next, 40);
@@ -1486,6 +1509,20 @@ const CourseTree = (function () {
 
   return {
     activeCatalogEntry,
+    activeCatalogIdentity(){const active=activeCatalogEntry();return active?chapterKey(active):'';},
+    readCatalogSnapshot(){
+      const catalog = catalogEntries();
+      const states = new Map(catalog.items.map(el => [el, readCatalogState(el)]));
+      const items = catalog.items.map(el => {
+        const title = chapterName(el);
+        const chapterId = catalogChapterId(el);
+        return {title,chapterId,...(chapterId?{key:chapterKey(el)}:{}),...states.get(el)};
+      });
+      const progress = catalogProgress(catalog, states);
+      return {items, progress, summary:readCatalogSummary(),
+        activeChapterId:progress.items.find(item=>item.active)?.chapterId || '',
+        tabs:readTaskTabs(), jobs:enumerate().map(({type,state})=>({type,state}))};
+    },
     activeCatalogKey(){const active=activeCatalogEntry();return active?chapterName(active):'';},
     refreshCatalog,resetTraversal,currentCatalogComplete,selectFirstIncomplete,chapterName,
     enumerate,
@@ -2722,6 +2759,7 @@ const Runner = (function () {
     currentJob: null,
     currentTitle: '',
     boundCatalog: '',
+    quizContext: null,
     handledWork:new Set(),
     playedCount: 0, // 真正开始播放过的次数
     confirmedCount: 0, // 平台确认完成的次数
@@ -2765,6 +2803,45 @@ const Runner = (function () {
 
   function isStale(token) {
     return token !== R.runToken;
+  }
+
+  function activeChapterIdentity() {
+    return CourseTree.activeCatalogIdentity?.() || CourseTree.activeCatalogKey?.() ||
+      CourseTree.catalogProgress().items.find(item => item.active)?.text || '';
+  }
+
+  function chapterChanged(chapter) {
+    const active = chapter && activeChapterIdentity();
+    return !!active && chapter !== active;
+  }
+
+  function quizDocumentAttached(doc) {
+    let view = doc?.defaultView;
+    if (!view) return false;
+    try {
+      for (; view !== window && view !== view.parent; view = view.parent) {
+        if (!view.frameElement?.isConnected || view.frameElement.contentDocument !== view.document) return false;
+      }
+      return view === window;
+    } catch {
+      return false;
+    }
+  }
+
+  function reconcilePlayback() {
+    if (!R.running) return;
+    const state = sm.state();
+    const quiz = R.quizContext;
+    const video = VideoCtl.current();
+    const abandonedQuiz = quiz && (chapterChanged(quiz.chapter) || !quizDocumentAttached(quiz.doc));
+    const abandonedVideo = state === 'playing' && (chapterChanged(R.boundCatalog) || video?.isConnected === false);
+    if (!abandonedQuiz && !abandonedVideo) return;
+    R.runToken++;
+    R.running = false;
+    stopQuiz();
+    stopAll();
+    sm.go('stopped', 'manual-chapter-change');
+    publish();
   }
 
   function snapshot() {
@@ -3132,7 +3209,7 @@ const Runner = (function () {
   async function playJob(job, token, options) {
     const opts = options || {};
     if (isStale(token) || !job) return;
-    R.boundCatalog=CourseTree.activeCatalogKey?.()||CourseTree.catalogProgress().items.find(i=>i.active)?.text||'';
+    R.boundCatalog = activeChapterIdentity();
     R.currentJob = job;
     R.currentTitle = job.title;
     if (sm.state() !== 'locating') sm.go('locating', 'job-selected');
@@ -3182,9 +3259,10 @@ const Runner = (function () {
     });
     bindMediaSignals(video);
     watchVideoQuiz(video, token);
+    if (handleVisibleQuiz(token, video)) return;
 
     const result = await VideoCtl.play(video);
-    if (isStale(token)) return;
+    if (isStale(token) || sm.state() === 'quizWait') return;
 
     if (!result.ok) {
       R.playRejectCount++;
@@ -3571,6 +3649,7 @@ const Runner = (function () {
     }
     R.currentJob = null;
     R.currentTitle = '';
+    R.boundCatalog = '';
     await locateAndPlay(token, null);
   }
 
@@ -3666,6 +3745,8 @@ const Runner = (function () {
   function watchVideoQuiz(video, token) {
     if (typeof QuizRunner === 'undefined') return;
     const check = () => {
+      if (isStale(token)) return;
+      reconcilePlayback();
       if(!isStale(token)&&sm.state()==='quizWait'&&!video.paused&&PauseClassifier.findQuizRoot(video.ownerDocument)){
         video.pause();
         return;
@@ -3774,6 +3855,8 @@ const Runner = (function () {
   // ---------------- 弹题流程（阶段 D1）----------------
   function startQuiz(token, quizDocument) {
     if (typeof QuizRunner === 'undefined') return;
+    const context = { doc: quizDocument, chapter: activeChapterIdentity() };
+    R.quizContext = context;
     QuizRunner.setHooks({
       onUpdate: function () {
         publish();
@@ -3782,13 +3865,20 @@ const Runner = (function () {
         resumeAfterQuiz(token, reason);
       },
     });
-    QuizRunner.start(quizDocument);
+    QuizRunner.start(quizDocument, () => {
+      if (isStale(token) || R.quizContext !== context) return false;
+      reconcilePlayback();
+      return !isStale(token) && R.quizContext === context;
+    });
   }
 
   // 弹题结束后重新检查播放器与任务状态，再继续播放
   function resumeAfterQuiz(token, reason) {
     if (isStale(token)) return;
     if (sm.state() !== 'quizWait') return;
+    reconcilePlayback();
+    if (isStale(token)) return;
+    R.quizContext = null;
 
     Log.info('弹题流程结束（' + (reason || 'resolved') + '），重新检查播放器');
     R.runToken++;
@@ -3808,12 +3898,14 @@ const Runner = (function () {
       }
       await locateAndPlay(next, R.currentJob ? R.currentJob.id : null);
     })().catch(function (e) {
+      if (isStale(next)) return;
       Log.error('弹题后恢复失败：' + (e && e.message));
       block('弹题后恢复失败：' + (e && e.message));
     });
   }
 
   function stopQuiz() {
+    R.quizContext = null;
     try {if(typeof QuizRunner!=='undefined')QuizRunner.stop();}catch{}
     try {if(typeof ChapterQuizRunner!=='undefined')ChapterQuizRunner.stop();}catch{}
   }
@@ -3885,6 +3977,7 @@ const Runner = (function () {
     R.lastError = '';
     R.currentJob = null;
     R.currentTitle = '';
+    R.boundCatalog = '';
     R.awaitingTries = 0;
     R.completion = null;
     R.pendingConfirm = new Set(Config.readPending());
@@ -3942,6 +4035,9 @@ const Runner = (function () {
   }
 
   function resume() {
+    const tokenBefore = R.runToken;
+    reconcilePlayback();
+    if (isStale(tokenBefore)) return false;
     const state = sm.state();
 
     if (state === 'quizWait') {
@@ -4163,6 +4259,7 @@ const Runner = (function () {
       const result=force&&typeof CourseTree.refreshCatalog==='function'?await CourseTree.refreshCatalog(true):{ok:live.ok,source:'live-catalog'};
       if(!force&&typeof CourseTree.refreshCatalog==='function')CourseTree.refreshCatalog(false).catch(()=>{});
       if(!isStale(token)&&R.running&&sm.state()==='needsReview'&&R.reviewCatalogSignature!==JSON.stringify(CourseTree.catalogProgress().items)){resume();return result;}
+      if (!isStale(token)) reconcilePlayback();
       if(handleVisibleQuiz(token, VideoCtl.current()))return result;
       if(!['live','reading'].includes(R.currentJob?.type)&&!isStale(token)&&R.running&&sm.state()==='playing'&&Config.get('advanceOnPlatformComplete')!==false&&(CourseTree.currentCatalogComplete?.()||(R.currentJob?.container?.isConnected&&CourseTree.readJobState(R.currentJob.container).state==='finished'))){
         const video=VideoCtl.current();stopWatchdog();VideoCtl.detach();if(video)video.pause();
@@ -4170,14 +4267,7 @@ const Runner = (function () {
       }
       return result;
     },
-    reconcilePlayback(){
-      if(!R.running||sm.state()!=='playing')return;
-      const active=CourseTree.activeCatalogKey?.()||CourseTree.catalogProgress().items.find(i=>i.active)?.text||'';
-      const video=VideoCtl.current();
-      if((video&&video.isConnected===false)||(R.boundCatalog&&active&&R.boundCatalog!==active)){
-        R.runToken++;R.running=false;stopAll();sm.go('stopped','manual-chapter-change');publish();
-      }
-    },
+    reconcilePlayback,
     diagnose,
     snapshot,
     evaluateCompletion,
@@ -4205,7 +4295,7 @@ const Runner = (function () {
 // 流程：检测 → 解析 → 请求模型 → 展示建议 → 用户确认勾选 → 用户提交 → 等题目消失 → 交还播放
 //
 // 安全与成本约束：
-//   - 只用 MutationObserver + 低频兜底检查，不截图、不持续调模型
+//   - 使用 MutationObserver 与低频检查，桌面端仅截取当前题目
 //   - 同一题目 hash 只请求一次（Llm 内部缓存 + 本模块 lastHash 双重去重）
 //   - 桌面端自动提交需启用对应设置，并确认页面实际选中了模型返回的选项
 //   - 无法识别 / 请求失败 → 进入 manual，不重试、不猜
@@ -4241,6 +4331,7 @@ const QuizRunner = (function () {
   let running = false;
   let handling = false;
   let quizDocument = document;
+  let contextIsCurrent = () => true;
   let generation = 0;
   let parseWaitSince = 0;
   let autoSubmitted = false;
@@ -4323,9 +4414,19 @@ const QuizRunner = (function () {
     }
   }
 
+  function isCurrent(token = generation) {
+    return running && token === generation && contextIsCurrent();
+  }
+
+  function questionIsCurrent(question, token) {
+    if (!isCurrent(token)) return false;
+    const current = QuizModel.parse(quizDocument);
+    return current.ok && current.root === question.root && current.hash === question.hash;
+  }
+
   // ---------- 检测 ----------
   function detectAndHandle() {
-    if (!running || handling) return;
+    if (!isCurrent() || handling) return;
     const root = QuizModel.findRoot(quizDocument);
 
     if (!root) {
@@ -4393,6 +4494,8 @@ const QuizRunner = (function () {
       S.applied = false;
       S.submitted = false;
       S.error = '';
+      autoSubmitted = false;
+      continuedFeedback = false;
 
       const nativeVision=!!window.__cxHost;
       if (nativeVision && Config.get('quizGateEnabled') !== true) {
@@ -4418,20 +4521,19 @@ const QuizRunner = (function () {
       if(nativeVision){
         const questionId='video-quiz:'+question.hash;
         let image=await window.__cxHost.captureQuestion({questionId});
-        if(!image?.ok && running && token===generation && QuizModel.parse(quizDocument).hash===question.hash){
-          image=await window.__cxHost.captureQuestion({questionId,minWidth:1600});
+        if (!questionIsCurrent(question, token)) return discardResult(token);
+        if (!image?.ok) {
+          image = await window.__cxHost.captureQuestion({questionId,minWidth:1600});
+          if (!questionIsCurrent(question, token)) return discardResult(token);
         }
         if(!image?.ok){console.info('CX_PLAYBACK quiz-capture-unavailable');throw new Error(image?.reason||'视频题目截图失败');}
-        if (!running || token !== generation || QuizModel.parse(quizDocument).hash !== question.hash) return;
         const response=await QuizVision.ask(image.dataUrl,questionId,question.options.map(o=>o.letter));
         if(response.ok){
           const checked=QuizModel.validateAnswer(question,{answer:response.answers,confidence:0,uncertain:false});
           result=checked.ok?{ok:true,payload:checked}:{ok:false,error:checked.errors.join('；')};
         }else result=response;
       }else result=await Llm.ask(question);
-      if(!running || token!==generation)return;
-      if(QuizModel.parse(quizDocument).hash!==question.hash){S.phase=PHASE.detecting;return;}
-      if (!running) return;
+      if (!questionIsCurrent(question, token)) return discardResult(token);
 
       if (!result.ok) {
         S.phase = PHASE.manual;
@@ -4454,7 +4556,7 @@ const QuizRunner = (function () {
       if (Config.get('quizAutoApply') === true) {
         applySuggestion({ silent: true });
       }
-      if (nativeVision && Config.get('quizAutoSubmit') === true && S.applied) {
+      if (nativeVision && Config.get('quizAutoSubmit') === true && S.applied && questionIsCurrent(question, token)) {
         const selected = new Set(S.suggestion.letters);
         const options = QuizModel.parse(quizDocument).options;
         const verified = options.length === S.question.options.length && options.every(option =>
@@ -4467,7 +4569,8 @@ const QuizRunner = (function () {
         }
       }
     } catch (e) {
-      if (!running || token !== generation) return;
+      if (!isCurrent(token)) return;
+      if (S.question && !questionIsCurrent(S.question, token)) return discardResult(token);
       S.phase = PHASE.manual;
       S.error = '弹题处理异常：' + (e && e.message);
       Log.error(S.error);
@@ -4475,6 +4578,13 @@ const QuizRunner = (function () {
     } finally {
       if (token === generation) handling = false;
     }
+  }
+
+  function discardResult(token) {
+    if (!isCurrent(token)) return;
+    resetState();
+    S.phase = PHASE.detecting;
+    publish();
   }
 
   // ---------- 应用建议（仅勾选）----------
@@ -4485,18 +4595,21 @@ const QuizRunner = (function () {
       return false;
     }
 
-    if (!S.question.root?.isConnected || QuizModel.parse(quizDocument).hash !== S.question.hash) return false;
+    if (!questionIsCurrent(S.question)) return false;
     const letters = new Set(S.suggestion.letters);
     let clicked = 0;
 
-    for (const option of S.question.options) {
+    const question = S.question;
+    for (const option of QuizModel.parse(quizDocument).options) {
+      if (!questionIsCurrent(question)) return false;
       if (!letters.has(option.letter) || QuizModel.isChecked(option) === true) continue;
       const target = option.input || option.box;
       if (!target) continue;
       if (Dom.click(target)) clicked++;
     }
 
-    S.applied = clicked > 0 || S.question.options.some(option => letters.has(option.letter) && QuizModel.isChecked(option) === true);
+    if (!questionIsCurrent(question)) return false;
+    S.applied = QuizModel.parse(quizDocument).options.some(option => letters.has(option.letter) && QuizModel.isChecked(option) === true);
     Log.info('已应用建议（勾选 ' + clicked + ' 项）');
     publish();
     return S.applied;
@@ -4514,7 +4627,7 @@ const QuizRunner = (function () {
     }
 
     const root = S.question.root;
-    if (!root?.isConnected || QuizModel.parse(quizDocument).hash !== S.question.hash) return false;
+    if (!questionIsCurrent(S.question)) return false;
     let button = null;
     for (const selector of SEL.quizSubmitButton) {
       try {
@@ -4529,8 +4642,6 @@ const QuizRunner = (function () {
     }
     if (!button) {
       // 视频弹题不一定有独立提交按钮（勾选即生效），此时不强行点击
-      S.submitted = true;
-      S.phase = PHASE.submitted;
       Log.warn('未找到提交按钮：该题型可能勾选即生效，请确认后手动继续');
       publish();
       return false;
@@ -4573,10 +4684,11 @@ const QuizRunner = (function () {
   }
 
   // ---------- 生命周期 ----------
-  function start(doc = document) {
+  function start(doc = document, isActive = () => true) {
     if (running) return false;
     generation++;
     quizDocument = doc;
+    contextIsCurrent = isActive;
     parseWaitSince = 0;
     resetState();
     running = true;

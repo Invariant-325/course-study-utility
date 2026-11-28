@@ -11,7 +11,9 @@ function createManualQuiz({browser,portal,playback,interval=500,timeout=30000}){
   const token=++generation,course=portal.status().selected;
   state={busy:true,phase:'opening',message:'正在打开所选章节'};
   try{
-   await playback.command('pause');if(token!==generation)return {ok:false,error:'已取消'};
+   const paused=await playback.command('pause');
+   if(token!==generation)return {ok:false,error:'已取消'};
+   if(paused?.ok===false)return paused;
    const opened=await portal.openChapter(chapter);if(!opened.ok)return opened;
    const attempted=new Set(),deadline=Date.now()+timeout;
    while(Date.now()<deadline){

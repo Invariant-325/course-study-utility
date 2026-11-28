@@ -76,7 +76,7 @@ let coursePortal = null;
 let playbackController=null,manualQuiz=null,chapterQuizBridge=null,questionCapture=null;
 const { createCoursePortal } = require('./course-portal.cjs');
 const { cleanChapterTitle } = require('./chapter-title.cjs');
-const { catalogChapterId, mergeCatalogProgress } = require('./page-catalog.cjs');
+const { mergeCatalogProgress } = require('./page-catalog.cjs');
 let loginSession = null;
 let closingWindow = false;
 let store = {};
@@ -634,8 +634,16 @@ function registerIpc() {
   app.on('before-quit',()=>scanner.close());
   ipcMain.handle('courses:list', async () => {const result=coursePortal?await coursePortal.list():{ok:true,courses:[],state:{phase:'loading'}};const key=await progressNamespace();const cache=key?store.courseProgressByAccount?.[key]||{}:{};if(key)scanner.enqueue(coursePortal.scanCandidates().map(c=>({...c,account:key})));result.batch=batch.snapshot();result.courses=result.courses.map(c=>({...c,progress:cache[c.id]||null}));return result;});
   ipcMain.handle('courses:refresh', async() => {if(manualQuiz?.status().busy)await manualQuiz.cancel();return coursePortal?coursePortal.refresh():{ok:false};});
-  ipcMain.handle('courses:open', async(_e,id) => {batch.cancel();if(manualQuiz?.status().busy)await manualQuiz.cancel();await studyResources?.stop();return coursePortal?coursePortal.open(id):{ok:false};});
-  ipcMain.handle('course:openChapter', async(_e,chapter) => {batch.cancel();if(manualQuiz?.status().busy)await manualQuiz.cancel();await studyResources?.stop();return coursePortal?coursePortal.openChapter(chapter):{ok:false};});
+  function switchStudyPage(open) {
+    if (!coursePortal || !playbackController) return {ok:false,error:'页面尚未就绪'};
+    return playbackController.switchPage(async () => {
+      batch.cancel();
+      if (manualQuiz?.status().busy) await manualQuiz.cancel();
+      return open();
+    });
+  }
+  ipcMain.handle('courses:open', (_e,id) => switchStudyPage(() => coursePortal.open(id)));
+  ipcMain.handle('course:openChapter', (_e,chapter) => switchStudyPage(() => coursePortal.openChapter(chapter)));
   ipcMain.on('course:domChanged',event=>{if(event.sender===(browser?.studyView||browser?.view)?.webContents&&isPlatformUrl(event.senderFrame?.url))notifyCourseChanged();});
   ipcMain.handle('course:refreshProgress',()=>coursePortal?coursePortal.refreshProgress():{ok:false});
 
@@ -912,23 +920,9 @@ function registerIpc() {
       var a = window.__cxNaturalWatchApp;
       if (!a || !a.tree) return { ok: false, reason: 'not-mounted' };
       try {
-        var cat = a.tree.catalogEntries();
-        var prog = null;
-        try { prog = a.tree.catalogProgress(); } catch (e) { prog = null; }
-        var sum = null;
-        try { sum = a.tree.readCatalogSummary(); } catch (e) { sum = null; }
-        var cursor = null;
-        try { cursor = a.config && a.config.readCursor ? a.config.readCursor() : null; } catch (e) { cursor = null; }
-        var cleanChapter = ${cleanChapterTitle.toString()};
-        var readChapterId = ${catalogChapterId.toString()};
-        var items = (cat.items || []).map(function (el) {
-          var label=el.querySelector('.chapter-title,.catalog_name,.catalog_title,.posCatalog_name,span[title]');
-          var title=cleanChapter(a.tree.chapterName?.(el)||label?.textContent||el.textContent||'');
-          var progress=a.tree.readCatalogState?.(el)||{pending:a.tree.readCatalogPending(el)};
-          var chapterId = readChapterId(el);
-          return {title,chapterId,...(chapterId?{key:'knowledge-'+chapterId}:{}),...progress};
-        });
-        return { ok: true, items: items, progress: prog, summary: sum, cursor: cursor,activeChapterId:readChapterId(a.tree.activeCatalogEntry?.()),tabs:a.tree.readTaskTabs?.(), jobs:a.tree.enumerate().map(j=>({type:j.type,state:j.state})) };
+        const catalog = a.tree.readCatalogSnapshot();
+        const cursor = a.config?.readCursor?.() || null;
+        return { ok: true, ...catalog, cursor };
       } catch (e) {
         return { ok: false, reason: String((e && e.message) || e) };
       }
@@ -964,7 +958,7 @@ function registerIpc() {
         }
         if(jobs.some(j=>['video','live','reading'].includes(j.type))||data.tabs?.video===true)saved.learningContent='yes';else if(data.emptyCatalog===true)saved.learningContent='none';saved.updatedAt=Date.now();saveStore();
       }
-      return {ok:true,data};
+      return {ok:true,courseId:id,data};
     } catch (e) {
       return { ok: false, reason: String((e && e.message) || e) };
     }
