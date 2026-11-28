@@ -39,6 +39,9 @@ const QuizRunner = (function () {
   let missingStreak = 0;
   let running = false;
   let handling = false;
+  let quizDocument = document;
+  let generation = 0;
+  let parseWaitSince = 0;
 
   function publish() {
     if (hooks.onUpdate) {
@@ -118,7 +121,7 @@ const QuizRunner = (function () {
   // ---------- 检测 ----------
   function detectAndHandle() {
     if (!running || handling) return;
-    const root = QuizModel.findRoot(document);
+    const root = QuizModel.findRoot(quizDocument);
 
     if (!root) {
       missingStreak++;
@@ -130,8 +133,12 @@ const QuizRunner = (function () {
     }
 
     missingStreak = 0;
-    if (S.phase === PHASE.suggested || S.phase === PHASE.manual || S.phase === PHASE.submitted) {
-      return; // 已有题目在处理，等用户操作
+    if ([PHASE.suggested, PHASE.manual, PHASE.submitted].includes(S.phase)) {
+      const next = QuizModel.parse(quizDocument);
+      if (!next.ok || next.hash === S.lastHash) return;
+      S.phase = PHASE.detecting;
+      S.suggestion = null;
+      parseWaitSince = 0;
     }
     handleQuestion();
   }
@@ -147,10 +154,13 @@ const QuizRunner = (function () {
   async function handleQuestion() {
     if (handling) return;
     handling = true;
+    const token = generation;
     try {
-      const question = QuizModel.parse(document);
+      const question = QuizModel.parse(quizDocument);
 
       if (!question.ok) {
+        parseWaitSince ||= Date.now();
+        if (window.__cxHost && Date.now() - parseWaitSince < 4000) return;
         S.phase = PHASE.manual;
         S.error = '无法可靠识别题目：' + question.reason;
         S.question = null;
@@ -189,10 +199,12 @@ const QuizRunner = (function () {
         const questionId='video-quiz:'+question.hash;
         const image=await window.__cxHost.captureQuestion({questionId});
         if(!image?.ok)throw new Error(image?.reason||'视频题目截图失败');
+        if (!running || token !== generation || QuizModel.parse(quizDocument).hash !== question.hash) return;
         const response=await QuizVision.ask(image.dataUrl,questionId,question.options.map(o=>o.letter));
         result=response.ok?{ok:true,payload:{letters:response.answers,confidence:0,uncertain:false}}:response;
       }else result=await Llm.ask(question);
-      if(QuizModel.parse(document).hash!==question.hash)return;
+      if(!running || token!==generation)return;
+      if(QuizModel.parse(quizDocument).hash!==question.hash){S.phase=PHASE.detecting;return;}
       if (!running) return;
 
       if (!result.ok) {
@@ -218,12 +230,13 @@ const QuizRunner = (function () {
         applySuggestion({ silent: true });
       }
     } catch (e) {
+      if (!running || token !== generation) return;
       S.phase = PHASE.manual;
       S.error = '弹题处理异常：' + (e && e.message);
       Log.error(S.error);
       publish();
     } finally {
-      handling = false;
+      if (token === generation) handling = false;
     }
   }
 
@@ -235,6 +248,7 @@ const QuizRunner = (function () {
       return false;
     }
 
+    if (!S.question.root?.isConnected || QuizModel.parse(quizDocument).hash !== S.question.hash) return false;
     const letters = new Set(S.suggestion.letters);
     let clicked = 0;
 
@@ -266,7 +280,7 @@ const QuizRunner = (function () {
     let button = null;
     for (const selector of SEL.quizSubmitButton) {
       try {
-        const found = root ? root.querySelector(selector) : document.querySelector(selector);
+        const found = root ? root.querySelector(selector) : quizDocument.querySelector(selector);
         if (found) {
           button = found;
           break;
@@ -321,15 +335,18 @@ const QuizRunner = (function () {
   }
 
   // ---------- 生命周期 ----------
-  function start() {
+  function start(doc = document) {
     if (running) return false;
+    generation++;
+    quizDocument = doc;
+    parseWaitSince = 0;
     resetState();
     running = true;
     S.phase = PHASE.detecting;
     publish();
 
     try {
-      const target = document.body || document.documentElement;
+      const target = quizDocument.body || quizDocument.documentElement;
       observer = new MutationObserver(function () {
         scheduleDetect();
       });
@@ -339,13 +356,14 @@ const QuizRunner = (function () {
     }
 
     // 兜底：MutationObserver 可能在 iframe 内部变化时收不到
-    fallbackTimer = setInterval(detectAndHandle, 2000);
+    fallbackTimer = setInterval(detectAndHandle, 500);
     detectAndHandle();
     Log.info('开始监听视频弹题');
     return true;
   }
 
   function stop() {
+    generation++;
     running = false;
     stopTimers();
     if (S.phase !== PHASE.resolved) S.phase = PHASE.idle;

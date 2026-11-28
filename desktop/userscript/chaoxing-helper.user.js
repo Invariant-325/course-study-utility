@@ -1766,25 +1766,25 @@ const PauseClassifier = (function () {
     };
   }
 
-  // 在可达文档里查找弹题容器（只读）
-  function detectQuizRoot() {
+  function findQuizRoot(preferredDocument) {
+    const local = [preferredDocument, document];
     try {
       const collected = Dom.collectDocuments(window, SEL.maxFrameDepth);
-      const docs = (collected && collected.documents) || [];
-      for (const entry of docs) {
-        for (const selector of SEL.quizRoot) {
-          try {
-            const found = entry.doc.querySelector(selector);
-            if (found && Dom.isVisible(found)) return true;
-          } catch (e) {
-            /* ignore */
-          }
-        }
+      for (const entry of collected.documents || []) local.push(entry.doc);
+    } catch (e) { /* A player can navigate during polling. */ }
+    for (const doc of new Set(local.filter(Boolean))) {
+      for (const selector of SEL.quizRoot) {
+        try {
+          const quiz = [...doc.querySelectorAll(selector)].find(Dom.isVisible);
+          if (quiz) return quiz;
+        } catch (e) { /* The iframe may no longer be accessible. */ }
       }
-    } catch (e) {
-      /* ignore */
     }
-    return false;
+    return null;
+  }
+
+  function detectQuizRoot(preferredDocument) {
+    return !!findQuizRoot(preferredDocument);
   }
 
   /**
@@ -1814,7 +1814,7 @@ const PauseClassifier = (function () {
     }
 
     // 2) 交互题目（调用方已给结论或此处实时检测）
-    const quizRootFound = input && input.quizRootFound !== undefined ? input.quizRootFound : detectQuizRoot();
+    const quizRootFound = input && input.quizRootFound !== undefined ? input.quizRootFound : detectQuizRoot(video?.ownerDocument);
     if (quizRootFound) {
       return Object.assign({ reason: 'quiz', label: REASONS.quiz, autoResume: false }, base);
     }
@@ -1854,6 +1854,7 @@ const PauseClassifier = (function () {
     classify,
     readSignals,
     detectQuizRoot,
+    findQuizRoot,
     REASONS,
   };
 })();
@@ -1911,8 +1912,8 @@ const QuizModel = (function () {
   function findRoot(doc) {
     for (const selector of SEL.quizRoot) {
       try {
-        const el = doc.querySelector(selector);
-        if (el && Dom.isVisible(el)) return el;
+        const el = [...doc.querySelectorAll(selector)].find(Dom.isVisible);
+        if (el) return el;
       } catch (e) {
         /* ignore */
       }
@@ -2716,6 +2717,8 @@ const Runner = (function () {
     settleObserver: null,
     settleTimer: null,
     watchdogTimer: null,
+    quizProbeTimer: null,
+    quizProbeObserver: null,
     advanceTimer: null,
     resumeTimer: null,
     pauseClassifyTimer: null,
@@ -2810,6 +2813,10 @@ const Runner = (function () {
   }
 
   function unbindMediaSignals() {
+    clearInterval(R.quizProbeTimer);
+    R.quizProbeTimer = null;
+    R.quizProbeObserver?.disconnect();
+    R.quizProbeObserver = null;
     if (R.intentDoc && R.intentHandler) {
       try {
         R.intentDoc.removeEventListener('pointerdown', R.intentHandler, true);
@@ -3147,6 +3154,7 @@ const Runner = (function () {
       },
     });
     bindMediaSignals(video);
+    watchVideoQuiz(video, token);
 
     const result = await VideoCtl.play(video);
     if (isStale(token)) return;
@@ -3172,13 +3180,14 @@ const Runner = (function () {
     Config.saveCursor({ jobKey: job.stableKey || job.id, jobTitle: job.title });
     if (sm.state() !== 'playing') sm.go('playing', 'play-started');
     startWatchdog(token);
+    handleVisibleQuiz(token, video);
     publish();
   }
 
   // ---------------- 结束 -> 等待平台确认 ----------------
   function onEnded(token) {
     if (isStale(token)) return;
-    if (sm.state() !== 'playing') return;
+    if (sm.state() !== 'playing' || handleVisibleQuiz(token, VideoCtl.current())) return;
     Log.info('视频播放结束（播放器事件）：' + R.currentTitle);
     stopWatchdog();
     sm.go('settling', 'video-ended');
@@ -3613,6 +3622,30 @@ const Runner = (function () {
     await playJob(target, token);
   }
 
+  function handleVisibleQuiz(token, video) {
+    if (isStale(token) || sm.state() !== 'playing') return false;
+    const quizRoot = PauseClassifier.findQuizRoot(video?.ownerDocument);
+    if (!quizRoot) return false;
+    stopWatchdog();
+    stopPendingTimers();
+    sm.go('quizWait', 'quiz-detected');
+    if (video && !video.paused && !video.ended) video.pause();
+    startQuiz(token, quizRoot.ownerDocument);
+    publish();
+    return true;
+  }
+
+  function watchVideoQuiz(video, token) {
+    if (typeof QuizRunner === 'undefined') return;
+    const check = () => handleVisibleQuiz(token, video);
+    const Observer = video.ownerDocument.defaultView?.MutationObserver;
+    if (Observer && video.ownerDocument.body) {
+      R.quizProbeObserver = new Observer(() => { if (video.paused) check(); });
+      R.quizProbeObserver.observe(video.ownerDocument.body, {childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden']});
+    }
+    R.quizProbeTimer = setInterval(check, 650);
+  }
+
   // ---------------- 暂停分诊（P0-2）----------------
   function onPause(token) {
     if (isStale(token)) return;
@@ -3648,14 +3681,7 @@ const Runner = (function () {
       return;
     }
 
-    if (verdict.reason === 'quiz') {
-      stopWatchdog();
-      sm.go('quizWait', 'quiz-detected');
-      Log.warn('检测到交互题目，已暂停自动连播，请处理（脚本不会自动提交）');
-      startQuiz(token);
-      publish();
-      return;
-    }
+    if (verdict.reason === 'quiz' && handleVisibleQuiz(token, video)) return;
 
     if (verdict.reason === 'user') {
       stopWatchdog();
@@ -3712,7 +3738,7 @@ const Runner = (function () {
   }
 
   // ---------------- 弹题流程（阶段 D1）----------------
-  function startQuiz(token) {
+  function startQuiz(token, quizDocument) {
     if (typeof QuizRunner === 'undefined') return;
     QuizRunner.setHooks({
       onUpdate: function () {
@@ -3722,7 +3748,7 @@ const Runner = (function () {
         resumeAfterQuiz(token, reason);
       },
     });
-    QuizRunner.start();
+    QuizRunner.start(quizDocument);
   }
 
   // 弹题结束后重新检查播放器与任务状态，再继续播放
@@ -4093,6 +4119,7 @@ const Runner = (function () {
       const result=force&&typeof CourseTree.refreshCatalog==='function'?await CourseTree.refreshCatalog(true):{ok:live.ok,source:'live-catalog'};
       if(!force&&typeof CourseTree.refreshCatalog==='function')CourseTree.refreshCatalog(false).catch(()=>{});
       if(!isStale(token)&&R.running&&sm.state()==='needsReview'&&R.reviewCatalogSignature!==JSON.stringify(CourseTree.catalogProgress().items)){resume();return result;}
+      if(handleVisibleQuiz(token, VideoCtl.current()))return result;
       if(!['live','reading'].includes(R.currentJob?.type)&&!isStale(token)&&R.running&&sm.state()==='playing'&&Config.get('advanceOnPlatformComplete')!==false&&(CourseTree.currentCatalogComplete?.()||(R.currentJob?.container?.isConnected&&CourseTree.readJobState(R.currentJob.container).state==='finished'))){
         const video=VideoCtl.current();stopWatchdog();VideoCtl.detach();if(video)video.pause();
         Log.info('平台已确认当前视频任务完成，停止播放并检查本章后续任务');sm.go('settling','platform-confirmed');sm.go('advancing','platform-confirmed');goAdvance(token);
@@ -4169,6 +4196,9 @@ const QuizRunner = (function () {
   let missingStreak = 0;
   let running = false;
   let handling = false;
+  let quizDocument = document;
+  let generation = 0;
+  let parseWaitSince = 0;
 
   function publish() {
     if (hooks.onUpdate) {
@@ -4248,7 +4278,7 @@ const QuizRunner = (function () {
   // ---------- 检测 ----------
   function detectAndHandle() {
     if (!running || handling) return;
-    const root = QuizModel.findRoot(document);
+    const root = QuizModel.findRoot(quizDocument);
 
     if (!root) {
       missingStreak++;
@@ -4260,8 +4290,12 @@ const QuizRunner = (function () {
     }
 
     missingStreak = 0;
-    if (S.phase === PHASE.suggested || S.phase === PHASE.manual || S.phase === PHASE.submitted) {
-      return; // 已有题目在处理，等用户操作
+    if ([PHASE.suggested, PHASE.manual, PHASE.submitted].includes(S.phase)) {
+      const next = QuizModel.parse(quizDocument);
+      if (!next.ok || next.hash === S.lastHash) return;
+      S.phase = PHASE.detecting;
+      S.suggestion = null;
+      parseWaitSince = 0;
     }
     handleQuestion();
   }
@@ -4277,10 +4311,13 @@ const QuizRunner = (function () {
   async function handleQuestion() {
     if (handling) return;
     handling = true;
+    const token = generation;
     try {
-      const question = QuizModel.parse(document);
+      const question = QuizModel.parse(quizDocument);
 
       if (!question.ok) {
+        parseWaitSince ||= Date.now();
+        if (window.__cxHost && Date.now() - parseWaitSince < 4000) return;
         S.phase = PHASE.manual;
         S.error = '无法可靠识别题目：' + question.reason;
         S.question = null;
@@ -4319,10 +4356,12 @@ const QuizRunner = (function () {
         const questionId='video-quiz:'+question.hash;
         const image=await window.__cxHost.captureQuestion({questionId});
         if(!image?.ok)throw new Error(image?.reason||'视频题目截图失败');
+        if (!running || token !== generation || QuizModel.parse(quizDocument).hash !== question.hash) return;
         const response=await QuizVision.ask(image.dataUrl,questionId,question.options.map(o=>o.letter));
         result=response.ok?{ok:true,payload:{letters:response.answers,confidence:0,uncertain:false}}:response;
       }else result=await Llm.ask(question);
-      if(QuizModel.parse(document).hash!==question.hash)return;
+      if(!running || token!==generation)return;
+      if(QuizModel.parse(quizDocument).hash!==question.hash){S.phase=PHASE.detecting;return;}
       if (!running) return;
 
       if (!result.ok) {
@@ -4348,12 +4387,13 @@ const QuizRunner = (function () {
         applySuggestion({ silent: true });
       }
     } catch (e) {
+      if (!running || token !== generation) return;
       S.phase = PHASE.manual;
       S.error = '弹题处理异常：' + (e && e.message);
       Log.error(S.error);
       publish();
     } finally {
-      handling = false;
+      if (token === generation) handling = false;
     }
   }
 
@@ -4365,6 +4405,7 @@ const QuizRunner = (function () {
       return false;
     }
 
+    if (!S.question.root?.isConnected || QuizModel.parse(quizDocument).hash !== S.question.hash) return false;
     const letters = new Set(S.suggestion.letters);
     let clicked = 0;
 
@@ -4396,7 +4437,7 @@ const QuizRunner = (function () {
     let button = null;
     for (const selector of SEL.quizSubmitButton) {
       try {
-        const found = root ? root.querySelector(selector) : document.querySelector(selector);
+        const found = root ? root.querySelector(selector) : quizDocument.querySelector(selector);
         if (found) {
           button = found;
           break;
@@ -4451,15 +4492,18 @@ const QuizRunner = (function () {
   }
 
   // ---------- 生命周期 ----------
-  function start() {
+  function start(doc = document) {
     if (running) return false;
+    generation++;
+    quizDocument = doc;
+    parseWaitSince = 0;
     resetState();
     running = true;
     S.phase = PHASE.detecting;
     publish();
 
     try {
-      const target = document.body || document.documentElement;
+      const target = quizDocument.body || quizDocument.documentElement;
       observer = new MutationObserver(function () {
         scheduleDetect();
       });
@@ -4469,13 +4513,14 @@ const QuizRunner = (function () {
     }
 
     // 兜底：MutationObserver 可能在 iframe 内部变化时收不到
-    fallbackTimer = setInterval(detectAndHandle, 2000);
+    fallbackTimer = setInterval(detectAndHandle, 500);
     detectAndHandle();
     Log.info('开始监听视频弹题');
     return true;
   }
 
   function stop() {
+    generation++;
     running = false;
     stopTimers();
     if (S.phase !== PHASE.resolved) S.phase = PHASE.idle;

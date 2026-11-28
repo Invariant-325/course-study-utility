@@ -387,3 +387,29 @@ test('桌面模式将未获平台确认的媒体留作待确认并尝试下一�
     assert.notEqual(Runner.state(),'completed');
   } finally { Runner.stop(); window.close(); }
 });
+
+test('视频已经在播且没有 pause 事件时也检测播放器子文档的弹题', async () => {
+  const html = jobHtml('unfinished');
+  const e = env(html);
+  const { Runner, Config, CourseTree } = e.exports;
+  const host = e.document.querySelector('.ans-job');
+  const iframe = e.document.createElement('iframe');
+  host.append(iframe);
+  const playerDoc = iframe.contentDocument;
+  const media = installVideo(playerDoc.body);
+  CourseTree.findVideoInJob = () => media.video;
+  let detectedDoc = null;
+  e.context.QuizRunner = {snapshot:()=>null,setHooks(){},start(doc){detectedDoc=doc},stop(){}};
+  Config.set('watchdogEnabled', false);
+  try {
+    assert(Runner.start());
+    assert(await waitForState(Runner, 'playing'));
+    const quiz = playerDoc.createElement('div');
+    quiz.className = 'ans-videoquiz';
+    quiz.getBoundingClientRect = () => ({width:300,height:160});
+    playerDoc.body.append(quiz);
+    assert(await waitForState(Runner,'quizWait',1600));
+    assert.equal(detectedDoc,playerDoc);
+    assert.equal(media.state.paused,true);
+  } finally {Runner.stop();e.window.close()}
+});

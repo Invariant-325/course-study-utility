@@ -74,25 +74,25 @@ const PauseClassifier = (function () {
     };
   }
 
-  // 在可达文档里查找弹题容器（只读）
-  function detectQuizRoot() {
+  function findQuizRoot(preferredDocument) {
+    const local = [preferredDocument, document];
     try {
       const collected = Dom.collectDocuments(window, SEL.maxFrameDepth);
-      const docs = (collected && collected.documents) || [];
-      for (const entry of docs) {
-        for (const selector of SEL.quizRoot) {
-          try {
-            const found = entry.doc.querySelector(selector);
-            if (found && Dom.isVisible(found)) return true;
-          } catch (e) {
-            /* ignore */
-          }
-        }
+      for (const entry of collected.documents || []) local.push(entry.doc);
+    } catch (e) { /* A player can navigate during polling. */ }
+    for (const doc of new Set(local.filter(Boolean))) {
+      for (const selector of SEL.quizRoot) {
+        try {
+          const quiz = [...doc.querySelectorAll(selector)].find(Dom.isVisible);
+          if (quiz) return quiz;
+        } catch (e) { /* The iframe may no longer be accessible. */ }
       }
-    } catch (e) {
-      /* ignore */
     }
-    return false;
+    return null;
+  }
+
+  function detectQuizRoot(preferredDocument) {
+    return !!findQuizRoot(preferredDocument);
   }
 
   /**
@@ -122,7 +122,7 @@ const PauseClassifier = (function () {
     }
 
     // 2) 交互题目（调用方已给结论或此处实时检测）
-    const quizRootFound = input && input.quizRootFound !== undefined ? input.quizRootFound : detectQuizRoot();
+    const quizRootFound = input && input.quizRootFound !== undefined ? input.quizRootFound : detectQuizRoot(video?.ownerDocument);
     if (quizRootFound) {
       return Object.assign({ reason: 'quiz', label: REASONS.quiz, autoResume: false }, base);
     }
@@ -162,6 +162,7 @@ const PauseClassifier = (function () {
     classify,
     readSignals,
     detectQuizRoot,
+    findQuizRoot,
     REASONS,
   };
 })();

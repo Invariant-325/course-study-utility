@@ -33,6 +33,8 @@ const Runner = (function () {
     settleObserver: null,
     settleTimer: null,
     watchdogTimer: null,
+    quizProbeTimer: null,
+    quizProbeObserver: null,
     advanceTimer: null,
     resumeTimer: null,
     pauseClassifyTimer: null,
@@ -127,6 +129,10 @@ const Runner = (function () {
   }
 
   function unbindMediaSignals() {
+    clearInterval(R.quizProbeTimer);
+    R.quizProbeTimer = null;
+    R.quizProbeObserver?.disconnect();
+    R.quizProbeObserver = null;
     if (R.intentDoc && R.intentHandler) {
       try {
         R.intentDoc.removeEventListener('pointerdown', R.intentHandler, true);
@@ -464,6 +470,7 @@ const Runner = (function () {
       },
     });
     bindMediaSignals(video);
+    watchVideoQuiz(video, token);
 
     const result = await VideoCtl.play(video);
     if (isStale(token)) return;
@@ -489,13 +496,14 @@ const Runner = (function () {
     Config.saveCursor({ jobKey: job.stableKey || job.id, jobTitle: job.title });
     if (sm.state() !== 'playing') sm.go('playing', 'play-started');
     startWatchdog(token);
+    handleVisibleQuiz(token, video);
     publish();
   }
 
   // ---------------- 结束 -> 等待平台确认 ----------------
   function onEnded(token) {
     if (isStale(token)) return;
-    if (sm.state() !== 'playing') return;
+    if (sm.state() !== 'playing' || handleVisibleQuiz(token, VideoCtl.current())) return;
     Log.info('视频播放结束（播放器事件）：' + R.currentTitle);
     stopWatchdog();
     sm.go('settling', 'video-ended');
@@ -930,6 +938,30 @@ const Runner = (function () {
     await playJob(target, token);
   }
 
+  function handleVisibleQuiz(token, video) {
+    if (isStale(token) || sm.state() !== 'playing') return false;
+    const quizRoot = PauseClassifier.findQuizRoot(video?.ownerDocument);
+    if (!quizRoot) return false;
+    stopWatchdog();
+    stopPendingTimers();
+    sm.go('quizWait', 'quiz-detected');
+    if (video && !video.paused && !video.ended) video.pause();
+    startQuiz(token, quizRoot.ownerDocument);
+    publish();
+    return true;
+  }
+
+  function watchVideoQuiz(video, token) {
+    if (typeof QuizRunner === 'undefined') return;
+    const check = () => handleVisibleQuiz(token, video);
+    const Observer = video.ownerDocument.defaultView?.MutationObserver;
+    if (Observer && video.ownerDocument.body) {
+      R.quizProbeObserver = new Observer(() => { if (video.paused) check(); });
+      R.quizProbeObserver.observe(video.ownerDocument.body, {childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden']});
+    }
+    R.quizProbeTimer = setInterval(check, 650);
+  }
+
   // ---------------- 暂停分诊（P0-2）----------------
   function onPause(token) {
     if (isStale(token)) return;
@@ -965,14 +997,7 @@ const Runner = (function () {
       return;
     }
 
-    if (verdict.reason === 'quiz') {
-      stopWatchdog();
-      sm.go('quizWait', 'quiz-detected');
-      Log.warn('检测到交互题目，已暂停自动连播，请处理（脚本不会自动提交）');
-      startQuiz(token);
-      publish();
-      return;
-    }
+    if (verdict.reason === 'quiz' && handleVisibleQuiz(token, video)) return;
 
     if (verdict.reason === 'user') {
       stopWatchdog();
@@ -1029,7 +1054,7 @@ const Runner = (function () {
   }
 
   // ---------------- 弹题流程（阶段 D1）----------------
-  function startQuiz(token) {
+  function startQuiz(token, quizDocument) {
     if (typeof QuizRunner === 'undefined') return;
     QuizRunner.setHooks({
       onUpdate: function () {
@@ -1039,7 +1064,7 @@ const Runner = (function () {
         resumeAfterQuiz(token, reason);
       },
     });
-    QuizRunner.start();
+    QuizRunner.start(quizDocument);
   }
 
   // 弹题结束后重新检查播放器与任务状态，再继续播放
@@ -1410,6 +1435,7 @@ const Runner = (function () {
       const result=force&&typeof CourseTree.refreshCatalog==='function'?await CourseTree.refreshCatalog(true):{ok:live.ok,source:'live-catalog'};
       if(!force&&typeof CourseTree.refreshCatalog==='function')CourseTree.refreshCatalog(false).catch(()=>{});
       if(!isStale(token)&&R.running&&sm.state()==='needsReview'&&R.reviewCatalogSignature!==JSON.stringify(CourseTree.catalogProgress().items)){resume();return result;}
+      if(handleVisibleQuiz(token, VideoCtl.current()))return result;
       if(!['live','reading'].includes(R.currentJob?.type)&&!isStale(token)&&R.running&&sm.state()==='playing'&&Config.get('advanceOnPlatformComplete')!==false&&(CourseTree.currentCatalogComplete?.()||(R.currentJob?.container?.isConnected&&CourseTree.readJobState(R.currentJob.container).state==='finished'))){
         const video=VideoCtl.current();stopWatchdog();VideoCtl.detach();if(video)video.pause();
         Log.info('平台已确认当前视频任务完成，停止播放并检查本章后续任务');sm.go('settling','platform-confirmed');sm.go('advancing','platform-confirmed');goAdvance(token);

@@ -48,8 +48,8 @@ const QuizModel = (function () {
   function findRoot(doc) {
     for (const selector of SEL.quizRoot) {
       try {
-        const el = doc.querySelector(selector);
-        if (el && Dom.isVisible(el)) return el;
+        const el = [...doc.querySelectorAll(selector)].find(Dom.isVisible);
+        if (el) return el;
       } catch (e) {
         /* ignore */
       }

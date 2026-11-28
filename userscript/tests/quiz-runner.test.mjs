@@ -216,3 +216,34 @@ test('编排：无法识别的题目进入 manual 而不是猜测', async () => 
 
   exports.QuizRunner.stop();
 });
+
+test('在播放器子文档读取弹题，并忽略同一子文档中的隐藏旧弹题', async () => {
+  const e = env('<iframe></iframe>');
+  const doc=e.document.querySelector('iframe').contentDocument;
+  doc.body.innerHTML='<div class="ans-videoquiz" style="display:none"></div>'+SINGLE_HTML;
+  for(const root of doc.querySelectorAll('.ans-videoquiz'))root.getBoundingClientRect=()=>({width:300,height:160});
+  e.exports.Config.set('llmEnabled',false);
+  try {
+    assert(e.exports.QuizRunner.start(doc));
+    await sleep(30);
+    assert.equal(e.exports.QuizRunner.snapshot().phase,'manual');
+    assert.match(e.exports.QuizRunner.snapshot().error,/AI 未开启/);
+    assert.equal(e.exports.QuizRunner.snapshot().question?.options.length,3);
+  } finally {e.exports.QuizRunner.stop();e.window.close()}
+});
+
+test('弹题容器先出现、选项晚到时等待并只识别一次', async () => {
+  const e=env('<div class="ans-videoquiz"></div>');
+  let calls=0;
+  e.window.__cxHost={captureQuestion:async()=>({ok:true,dataUrl:'fixture'})};
+  e.context.QuizVision={readConfig:()=>({enabled:true}),ask:async()=>{calls++;return {ok:true,answers:['A']}}};
+  try {
+    assert(e.exports.QuizRunner.start());
+    assert.equal(e.exports.QuizRunner.snapshot().phase,'detecting');
+    const tpl=e.document.createElement('template');tpl.innerHTML=SINGLE_HTML;
+    e.document.querySelector('.ans-videoquiz').innerHTML=tpl.content.firstElementChild.innerHTML;
+    for(let i=0;i<30&&!calls;i++)await sleep(25);
+    assert.equal(calls,1);
+    assert.equal(e.exports.QuizRunner.snapshot().phase,'suggested');
+  } finally {e.exports.QuizRunner.stop();e.window.close()}
+});
