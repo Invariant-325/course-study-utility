@@ -101,6 +101,92 @@ test('集成：start 定位到第一个未完成视频并进入 playing', async 
   window.close();
 });
 
+test('目录显示待完成时，选中只有任务点标记的内嵌视频并正常播放',async()=>{
+  const {exports,document,window}=loadEnv(FILES,{html:
+    '<div id="coursetree"><div class="posCatalog_select posCatalog_active" data-pending="2"><span class="posCatalog_name">4.1 串的类型定义</span></div></div>'+
+    '<video id="preview"></video><div class="ans-attach-ct"><span class="ans-job-icon" aria-label="任务点">任务点</span></div>'+
+    '<div class="ans-attach-ct ans-job-finished"><span class="ans-job-icon"></span></div>'});
+  const {Runner,Config,CourseTree}=exports;
+  try {
+    Config.load();
+    const containers=document.querySelectorAll('.ans-attach-ct');
+    const media=installPlayableVideo(containers[0]).video;
+    const completedMedia=installPlayableVideo(containers[1]).video;
+    const jobs=CourseTree.enumerate();
+    assert.deepEqual(Array.from(jobs,job=>[job.type,job.state]),[['video','unknown'],['video','finished']]);
+    assert.equal(Runner.start(),true);
+    for(let i=0;i<40 && Runner.state()!=='playing';i++)await sleep(25);
+    assert.equal(Runner.state(),'playing');
+    assert.equal(media.paused,false);
+    assert.equal(completedMedia.paused,true);
+  } finally {
+    Runner.stop();
+    window.close();
+  }
+});
+
+test('桌面启动等待晚于文档加载的视频，并重新尝试旧版留下的任务', async () => {
+  const { exports, document, window } = loadEnv(FILES, {html:
+    '<div id="coursetree"><div class="posCatalog_select posCatalog_active" data-pending="2">本章</div></div>'});
+  const { Runner, Config, CourseTree, CourseUrl } = exports;
+  window.__cxHost = {};
+  Config.load();
+  Config.savePending([CourseUrl.jobKey({type:'video',indexInDoc:1})]);
+  try {
+    assert.equal(Runner.start(), true);
+    await sleep(70);
+    document.body.insertAdjacentHTML('beforeend', '<div class="ans-attach-ct"><iframe src="/ananas/modules/pdf/index.html"></iframe></div>');
+    await sleep(850);
+    document.body.insertAdjacentHTML('beforeend', '<div class="ans-attach-ct videoContainer"><span class="ans-job-icon" aria-label="任务点未完成"></span></div>');
+    const player = installPlayableVideo(document.querySelector('.videoContainer')).video;
+    const videoJob = CourseTree.enumerate().find(job => job.type === 'video');
+    assert.ok(Config.readPending().includes(videoJob.stableKey));
+    for (let i = 0; i < 80 && Runner.state() !== 'playing'; i++) await sleep(25);
+    assert.equal(Runner.state(), 'playing');
+    assert.equal(player.paused, false);
+  } finally {
+    Runner.stop();
+    window.close();
+  }
+});
+
+test('电子商务：唯一待完成项和平台视频附件无图标时仍能播放及继续', async () => {
+  const { exports, document, window } = loadEnv(FILES, {html:
+    '<div id="coursetree"><div class="posCatalog_select posCatalog_active" data-pending="1">8.4 小易宠大作为</div></div>' +
+    '<div class="ans-attach-ct videoContainer"><iframe class="ans-attach-online ans-insertvideo-online" src="/ananas/modules/video/index.html"></iframe></div>'});
+  const { Runner, Config, CourseTree } = exports;
+  window.__cxHost = {};
+  Config.load();
+  const container = document.querySelector('.videoContainer');
+  const frameDocument = container.querySelector('iframe').contentDocument;
+  frameDocument.open();
+  frameDocument.write('<!doctype html><html><body></body></html>');
+  frameDocument.close();
+  const player = installPlayableVideo(frameDocument.body).video;
+  try {
+    const [job] = CourseTree.enumerate();
+    assert.equal(job.state, 'unknown');
+    assert.equal(CourseTree.pickNextVideoTarget([job,{...job,id:'other'}], null).job, null);
+    container.setAttribute('data-isjob','false');
+    assert.equal(CourseTree.pickNextVideoTarget([job], null).job, null);
+    container.removeAttribute('data-isjob');
+    assert.equal(Runner.start(), true);
+    for (let i=0;i<40&&Runner.state()!=='playing';i++) await sleep(25);
+    assert.equal(Runner.state(), 'playing');
+    assert.equal(player.paused, false);
+    assert.equal(Runner.pause(), true);
+    assert.equal(player.paused, true);
+    assert.equal(Runner.resume(), true);
+    for (let i=0;i<40&&Runner.state()!=='playing';i++) await sleep(25);
+    assert.equal(Runner.state(), 'playing');
+    assert.equal(player.paused, false);
+    assert.equal(Runner.snapshot().confirmedCount, 0);
+  } finally {
+    Runner.stop();
+    window.close();
+  }
+});
+
 test('集成：ended 后平台标记完成，自动切到下一个任务点', async () => {
   const { exports, document, window } = loadEnv(FILES, { html: '<!doctype html><html><body></body></html>' });
   const { Runner, Config } = exports;

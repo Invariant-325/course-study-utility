@@ -51,6 +51,19 @@ test('类型识别：iframe src 判定 video / work / document', () => {
   );
 });
 
+test('考试任务单独识别，不进入章节测验队列或点击入口', () => {
+  const {exports:{CourseTree},document} = env(
+    '<div class="ans-job"><span class="ans-job-icon" aria-label="任务点未完成"></span>'+
+    '<iframe data=\'{"jobType":"exam"}\' src="/ananas/modules/work/index.html"></iframe>'+
+    '<button onclick="openExam()">开始考试</button></div>' + jobHtml({type:'work',state:'unfinished'})
+  );
+  document.querySelector('button').addEventListener('click',()=>assert.fail('自动测验不应点击考试'));
+  const jobs=CourseTree.enumerate();
+  assert.equal(jobs.map(job=>job.type).join(','),'exam,work');
+  assert.equal(CourseTree.findPendingWorkJobs(jobs).length,1);
+  assert.equal(CourseTree.openWorkJob({...jobs[0],type:'work'}).reason,'exam-task');
+});
+
 test('跨 iframe：任务点在第二层文档里也能枚举到', () => {
   const { exports, document } = env('');
   makeIframe(document, jobHtml({ state: 'unfinished' }));

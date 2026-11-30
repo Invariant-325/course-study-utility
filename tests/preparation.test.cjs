@@ -7,6 +7,7 @@ const {createPlaybackController} = require('../desktop/playback-controller.cjs')
 function fixture() {
   const url = 'https://unit.chaoxing.com/mycourse/studentstudy?courseId=42';
   let mounted = false, starts = false, face = false;
+  let currentUrl = url, loading = false;
   const frame = {url, frames:[], async executeJavaScript(code) {
     if (code.includes('function readCourseLinks')) return [{url,name:'测试课程'}];
     if (code.includes('function readChallenge')) return face ? {kind:'face',image:'fixture'} : null;
@@ -14,9 +15,11 @@ function fixture() {
     if (code.includes('runner.start()')) return starts;
     return null;
   }};
-  const browser = {view:{webContents:{isDestroyed:()=>false,mainFrame:frame}},goto:async()=>({ok:true})};
+  const browser = {view:{webContents:{isDestroyed:()=>false,mainFrame:frame}},goto:async()=>({ok:true}),
+    info:()=>({url:currentUrl,loading})};
   const portal = createCoursePortal({browser,interval:10000,preparationTimeoutMs:40});
-  return {browser,portal,mount(value){mounted=true;starts=value},face(value){face=value}};
+  return {browser,portal,mount(value){mounted=true;starts=value},face(value){face=value},
+    at(url, isLoading=false){currentUrl=url;loading=isLoading}};
 }
 
 test('preparation timeout clears pending and exposes error; a later retry starts', async () => {
@@ -53,6 +56,27 @@ test('identity verification presents a waiting state rather than preparing', asy
     const playback=createPlaybackController({browser:f.browser,portal:f.portal});
     assert.equal((await playback.status()).mode,'waiting');
     assert.match((await playback.status()).reason,/人脸/);
+  } finally {f.portal.close()}
+});
+
+test('reopening the same course preserves the existing face prompt and pending start', async () => {
+  const f=fixture();
+  try {
+    const {courses:[course]}=await f.portal.list();
+    f.face(true);
+    await f.portal.open(course.id);
+    await f.portal.start();
+    await f.portal.tick();
+    const reused=f.portal.reuseCurrent(course.id);
+    assert.equal(reused.reused,true);
+    assert.equal(reused.state.verification.image,'fixture');
+    assert.equal(f.portal.status().pendingStart,true);
+    f.at('https://unit.chaoxing.com/mycourse/studentstudy?courseId=42&clazzid=2');
+    assert.equal(f.portal.reuseCurrent(course.id),null);
+    f.at('https://unit.chaoxing.com/mycourse/studentstudy?courseId=43');
+    assert.equal(f.portal.reuseCurrent(course.id),null);
+    f.at('https://unit.chaoxing.com/mycourse/studentstudy?courseId=42',true);
+    assert.equal(f.portal.reuseCurrent(course.id),null);
   } finally {f.portal.close()}
 });
 
@@ -94,6 +118,34 @@ test('an active player takes precedence over a stopped frame with a stale title'
   const status=await controller.status();
   assert.equal(status.mode,'playing');
   assert.equal(status.video.currentTime,25);
+});
+
+test('new course auto-starts; a pause during navigation cancels the scheduled start', async () => {
+  let starts=0, finishOpening, announceOpening;
+  const controller=createPlaybackController({browser:{},portal:{
+    status:()=>({selected:'course'}),
+    start:async()=>{starts++;return {ok:true,pending:true};},
+    cancelStart(){},
+  }});
+  try {
+    const opened=await controller.switchPage(async()=>({ok:true}),{autoStart:true});
+    assert.equal(opened.start.pending,true);
+    assert.equal(starts,1);
+
+    const opening=new Promise(resolve=>{announceOpening=resolve;});
+    const switching=controller.switchPage(async()=>{
+      announceOpening();
+      await new Promise(resolve=>{finishOpening=resolve;});
+      return {ok:true};
+    },{autoStart:true});
+    await opening;
+    await controller.command('pause');
+    finishOpening();
+    assert.deepEqual(await switching,{ok:true});
+    assert.equal(starts,1);
+    await controller.switchPage(async()=>({ok:true}));
+    assert.equal(starts,1,'chapter navigation does not request a new course start');
+  } finally {controller.cancelRecovery()}
 });
 
 test('a video answer awaiting confirmation cannot be mistaken for a failed playback start', async () => {

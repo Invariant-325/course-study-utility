@@ -18,6 +18,18 @@ function isLandingUrl(value) {
   if (u.searchParams.has('code') || u.searchParams.has('ticket')) return false;
   return u.hostname === 'i.chaoxing.com' && /^\/(?:base(?:\/index)?|index)?\/?$/.test(u.pathname);
 }
+// The QR flow may return to the official portal using an older HTTP URL.
+// Keep its callback path and parameters, but send the request only over TLS.
+function securePortalReturn(value, source) {
+  if (!isAllowedNavigationUrl(source)) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' || url.hostname !== 'i.chaoxing.com' || url.port || url.username || url.password ||
+        !/^\/(?:base(?:\/index)?|index)?\/?$/.test(url.pathname)) return null;
+    url.protocol = 'https:';
+    return url.href;
+  } catch { return null; }
+}
 // Runs in the portal document. Clicking keeps its handlers, iframe target, and
 // all URL parameters intact. No account/course IDs or signed URLs are invented.
 function clickCourseMenu() {
@@ -42,4 +54,4 @@ function clickCourseMenu() {
 }
 function cookieUrl(c) { return (c.secure ? 'https://' : 'http://') + c.domain.replace(/^\./, '') + (c.path || '/'); }
 function cookieIdentity(c) { return JSON.stringify([c.domain, c.path || '/', c.name]); }
-module.exports = { PORTAL_URL, isPlatformUrl, isAllowedNavigationUrl, isLandingUrl, clickCourseMenu, cookieUrl, cookieIdentity };
+module.exports = { PORTAL_URL, isPlatformUrl, isAllowedNavigationUrl, isLandingUrl, securePortalReturn, clickCourseMenu, cookieUrl, cookieIdentity };

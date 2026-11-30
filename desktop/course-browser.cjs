@@ -1,5 +1,5 @@
 const {withDeadline}=require('./playback-deadline.cjs');
-const { PORTAL_URL, isPlatformUrl, isAllowedNavigationUrl, isLandingUrl, clickCourseMenu } = require('./browser-policy.cjs');
+const { PORTAL_URL, isPlatformUrl, isAllowedNavigationUrl, isLandingUrl, securePortalReturn, clickCourseMenu } = require('./browser-policy.cjs');
 
 function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, defaultMuted = false }) {
   const pages = [];
@@ -20,6 +20,8 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
   // the user's browser. Images/video CDN requests are not treated as documents.
   ses.webRequest.onBeforeRequest({urls:['<all_urls>']},(details,callback)=>{
     const documentRequest=details.resourceType==='mainFrame'||details.resourceType==='subFrame';
+    const secureReturn=documentRequest&&details.method==='GET'&&securePortalReturn(details.url,details.webContents?.getURL());
+    if(secureReturn){log('login-return-upgraded');callback({redirectURL:secureReturn});return;}
     const cancel=documentRequest&&details.url!=='about:blank'&&details.url!=='about:srcdoc'&&!isAllowedNavigationUrl(details.url);
     if(cancel)blocked(details.url,'document-request');callback({cancel});
   });
@@ -138,13 +140,14 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
       } }, createWindow: opts => create(opts,page).webContents };
     });
     wc.on('will-navigate', (event, url) => {
-      if (!isAllowedNavigationUrl(url)) {event.preventDefault();blocked(url,'navigate');}
+      if (!isAllowedNavigationUrl(url) && !securePortalReturn(url,wc.getURL())) {event.preventDefault();blocked(url,'navigate');}
     });
     wc.on('will-frame-navigate',event=>{
-      if(event.url!=='about:blank'&&event.url!=='about:srcdoc'&&!isAllowedNavigationUrl(event.url)){event.preventDefault();blocked(event.url,'frame');}
+      if(event.url!=='about:blank'&&event.url!=='about:srcdoc'&&!isAllowedNavigationUrl(event.url)&&!securePortalReturn(event.url,wc.getURL())){event.preventDefault();blocked(event.url,'frame');}
     });
     wc.on('will-redirect',(event,url)=>{
-      if(!isAllowedNavigationUrl(event.url||url)){event.preventDefault();blocked(event.url||url,'redirect');}
+      const target=event.url||url;
+      if(!isAllowedNavigationUrl(target)&&!securePortalReturn(target,wc.getURL())){event.preventDefault();blocked(target,'redirect');}
     });
     wc.on('certificate-error',(event,_url,_error,_certificate,callback)=>{
       event.preventDefault();states.get(page).error='网页证书验证失败，已拒绝连接';log('certificate-rejected');callback(false);
