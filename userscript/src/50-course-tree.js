@@ -136,6 +136,7 @@ const CourseTree = (function () {
     if (!el || !el.querySelectorAll) return false;
     try {
       if (el.querySelector('.ans-job-icon')) return true;
+      if (el.matches('[data-isjob="true"]') && queryFirst(el,SEL.videoElement)) return true;
       return el.querySelectorAll('iframe').length > 0;
     } catch (e) {
       return false;
@@ -181,7 +182,31 @@ const CourseTree = (function () {
   }
 
   // ---------- 类型 ----------
-  function detectJobType(frames) {
+  const examPath = /\/(?:exam(?:-ans)?|examination|testpaper)(?:\/|$)/i;
+  const examData = /^(?:(?:course|final)[ _-]*)?(?:exam(?:ination)?|考试|期末考试|课程考试)$/i;
+
+  function isExamControl(node) {
+    const label = Dom.textOf(node,80).replace(/\s+/g,'');
+    if (/^(?:考试|课程考试|期末考试|开始考试|进入考试|参加考试|继续考试|查看考试)$/.test(label)) return true;
+    if (/\b(?:open|start|enter|join|continue)(?:Course)?Exam\b/i.test(node.getAttribute('onclick') || '')) return true;
+    try {
+      const target = node.getAttribute('href');
+      return !!target && examPath.test(new URL(target,node.ownerDocument.baseURI).pathname);
+    } catch { return false; }
+  }
+
+  function isExamJob(frames, container) {
+    if ([...(container?.querySelectorAll('a,button,[role=button],[onclick]') || [])].some(isExamControl)) return true;
+    return frames.some(frame => {
+      const data = Dom.parseFrameData(frame);
+      if ([data?.type,data?.jobType,data?.jobTypeName].some(value => examData.test(String(value || '').trim()))) return true;
+      try { return examPath.test(new URL(Dom.frameUrl(frame)).pathname); } catch { return false; }
+    });
+  }
+
+  function detectJobType(frames,container) {
+    if (isExamJob(frames,container)) return 'exam';
+    if (container && queryFirst(container,SEL.videoElement)) return 'video';
     for (const frame of frames) {
       const url = Dom.frameUrl(frame);
       if (!url) continue;
@@ -196,11 +221,11 @@ const CourseTree = (function () {
       if (!raw) continue;
       if (/video/.test(raw)) return 'video';
       if (/audio/.test(raw)) return 'audio';
-      if (/work|test|quiz|exam/.test(raw)) return 'work';
+      if (/work|test|quiz/.test(raw)) return 'work';
       if (/doc|pdf|ppt|image|img/.test(raw)) return 'document';
       return raw;
     }
-    return 'unknown';
+    return frames.some(frame=>deepFindVideo(frame,0)) ? 'video' : 'unknown';
   }
 
   // ---------- 任务点描述 ----------
@@ -249,7 +274,7 @@ const CourseTree = (function () {
           state: currentCatalogComplete()?'finished':stateInfo.state,
           stateBy: stateInfo.by,
           stateLabel: stateInfo.label || '',
-          type: detectJobType(frames),
+          type: detectJobType(frames,container),
         };
         job.title = describeJob(job);
         job.stableKey = CourseUrl.jobKey(job);
@@ -309,6 +334,17 @@ const CourseTree = (function () {
     return null;
   }
 
+  function isPlatformVideoAttachment(job) {
+    return job.container?.matches('.ans-attach-ct.videoContainer:not([data-isjob="false"])') && job.frames?.some(frame => {
+      if (!frame.matches(SEL.jobVideoFrame) || frame.getAttribute('data-isjob') === 'false') return false;
+      const source = Dom.frameUrl(frame);
+      try {
+        const url = new URL(source);
+        return url.origin === location.origin && /^\/(?:mooc-ans\/)?ananas\/modules\/video\/index\.html$/i.test(url.pathname);
+      } catch { return false; }
+    });
+  }
+
   // ---------- 目标选择 ----------
   // 从 currentId 之后找第一个"平台标记未完成且能拿到 video"的任务点。
   // excludeKeys: 已跳过待确认(awaitingConfirm 后用户选择跳过)的任务，必须排除，
@@ -317,6 +353,7 @@ const CourseTree = (function () {
     const excludeKeys = (options && options.excludeKeys) || null;
     let passed = !currentId;
     const skipped = [];
+    let pendingChapter;
 
     for (const job of jobs) {
       if (!passed) {
@@ -328,9 +365,19 @@ const CourseTree = (function () {
         skipped.push(job);
         continue;
       }
-      if (job.state === 'unknown' && !(['live','reading'].includes(job.type)&&catalogProgress().items.some(i=>i.active&&i.pending>0))) {
-        skipped.push(job);
-        continue;
+      if (job.state === 'unknown') {
+        pendingChapter ??= catalogProgress().items.find(item=>item.active)?.pending ?? 0;
+        // Some course cards omit the task icon. A single pending entry and its sole
+        // native video attachment are enough to try playback, not to confirm completion.
+        const soleVideo = job.type === 'video' && pendingChapter === 1 && jobs.length === 1 && isPlatformVideoAttachment(job);
+        const video = pendingChapter > 0 && job.type==='video' &&
+          (job.container?.matches('[data-isjob="true"]') || queryFirst(job.container,SEL.jobIcon) || soleVideo)
+          ? findVideoInJob(job) : null;
+        const markedVideo = video && !video.ended;
+        if (!markedVideo && !(pendingChapter > 0 && ['live','reading'].includes(job.type))) {
+          skipped.push(job);
+          continue;
+        }
       }
       if (['video','live','reading','unknown'].includes(job.type)) {
         if (job.type === 'unknown') {
@@ -361,6 +408,9 @@ const CourseTree = (function () {
   function openWorkJob(job) {
     if (!job || !job.container) return { ok: false, reason: 'no-container' };
     const container = job.container;
+    if (job.type === 'exam' || isExamJob([...container.querySelectorAll('iframe')],container)) {
+      return {ok:false,reason:'exam-task'};
+    }
 
     let links = [];
     try {
@@ -393,7 +443,7 @@ const CourseTree = (function () {
       } catch (e) {
         continue;
       }
-      if (/work|homework|quiz|ti|exam/i.test(oc)) {
+      if (/work|homework|quiz|ti/i.test(oc)) {
         if (Dom.click(el)) return { ok: true, by: 'onclick', onclick: oc.slice(0, 80) };
       }
     }
@@ -415,7 +465,7 @@ const CourseTree = (function () {
     const docs=Dom.collectDocuments(window,SEL.maxFrameDepth).documents||[{doc:document}];
     for(const {doc} of docs)for(const node of doc.querySelectorAll('a,button,[role=tab],.prev_white,.prev_title,.prev_list li')){
       const label=Dom.textOf(node,80).replace(/\s+/g,'');
-      if(!/^\d*(?:章节测验|本章测验|章节习题|本章习题|课后测验|课后测试|课后练习|随堂测验)$/.test(label))continue;
+      if(!/^\d*(?:章节测验|本章测验|章节习题|本章习题|课后测验|课后测试|课后练习|随堂测验)$/.test(label) || isExamControl(node))continue;
       if(Dom.click(node))return {ok:true,by:'chapter-quiz-tab'};
     }
     return {ok:false,reason:'no-quiz-tab'};

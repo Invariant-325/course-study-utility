@@ -588,3 +588,12 @@
 .side-stack {
   padding-bottom: 72px;
 }
+.course-exams summary { cursor: pointer; }
+.course-exams #examNote { margin-top: 8px; }
+.course-exams ul { padding-inline-start: 20px; margin: 8px 0 0; overflow-wrap: anywhere; }
+.course-exams li + li { margin-top: 8px; }
+.course-exams small { display: block; color: var(--md-sys-color-on-surface-variant); }
+.course-exams #courseCheckStart,
+.course-exams #courseCheckResult:not(:empty) { margin-top: 10px; }
+.exam-clock[hidden] { display: none; }
+.exam-clock { white-space: nowrap; font-variant-numeric: tabular-nums; }

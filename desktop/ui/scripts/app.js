@@ -17,6 +17,8 @@
   let selectedCourse = '';
   let openingCourse = false;
   let overviewRequest = 0;
+  let accountRevision = 0;
+  let loggingOut = false;
   let PROFILE={name:'',avatar:''};
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   let CHAPTERS = [];
@@ -133,6 +135,33 @@ function renderAccount() {
  if(avatar){avatar.textContent=(PROFILE.name||'账户').slice(0,1);if(PROFILE.avatar){const img=document.createElement('img');img.src=PROFILE.avatar;img.alt='平台头像';img.onerror=()=>{avatar.textContent=(PROFILE.name||'账户').slice(0,1)};avatar.replaceChildren(img)}}
 }
 
+async function logout() {
+  if (loggingOut) return;
+  if (!App?.logout) { snack('请在桌面客户端使用退出登录'); return; }
+  loggingOut = true;
+  accountRevision++;
+  overviewRequest++;
+  try {
+    const result = await App.logout();
+    if (!result?.ok) { snack(result?.error || '退出失败，请重试'); return; }
+    selectedCourse = '';
+    COURSES = []; CHAPTERS = []; RUNNER = {mounted:false,snap:{}};
+    PROFILE = {name:'',avatar:''};
+    if ($('#ctxCourse')) $('#ctxCourse').textContent = '尚未选择课程';
+    if ($('#courseCount')) $('#courseCount').textContent = '0';
+    renderAccount(); renderSideCourses(); renderChapters(); renderQueue();
+    goto('home');
+    snack(result.loginPageReady ? '已退出登录' : '已退出登录，登录页加载失败，可刷新课程列表重试');
+  } catch {
+    snack('退出失败，请重试');
+  } finally {
+    loggingOut = false;
+    refreshLiveOverview().catch(() => {});
+    loadRunnerState().catch(() => {});
+    pollCourseStatus().catch(() => {});
+  }
+}
+
 // 头像菜单
 function bindAccount() {
   const user = $('#accUser');
@@ -181,9 +210,7 @@ function bindAccount() {
       if (mi === 'settings') goto('settings');
       else if (mi === 'about') goto('about');
       else if (mi === 'logout')
-        openDialog('退出登录', '退出后会清除本机保存的学习通登录状态，需要重新登录。确定？', () =>
-          snack('退出登录尚未接入，请显示网页后在平台账户菜单退出')
-        );
+        openDialog('退出登录', '当前学习会停止。下次使用时需要重新登录。', logout);
     });
   });
 
@@ -385,9 +412,11 @@ function bindAccount() {
   }
 
   async function loadCourses() {
-    if (!App || typeof App.courseOverview !== 'function') return;
+    if (loggingOut || !App || typeof App.courseOverview !== 'function') return;
+    const account = accountRevision;
     if (App.coursesList) {
       const catalog = await App.coursesList();
+      if (account !== accountRevision) return;
       if (catalog && catalog.ok) {
         PROFILE=catalog.profile||PROFILE;renderAccount();
         if(catalog.batch?.active&&catalog.state?.selected)selectedCourse=catalog.state.selected;
@@ -483,7 +512,10 @@ function bindAccount() {
   }
 
   async function loadRunnerState() {
+    if (loggingOut) return;
+    const account = accountRevision;
     const d = await readRunner();
+    if (account !== accountRevision) return;
     RUNNER = d;
     const s = d.snap || {};
     playing = d.mode?d.mode==='playing':!!d.mounted&&['playing','locating','settling','advancing'].includes(s.state);
@@ -510,7 +542,8 @@ function bindAccount() {
       const pct = v.duration > 0 ? Math.round(((v.currentTime || 0) / v.duration) * 100) : 0;
       nowChapter.textContent = onCourse
         ? (s.jobTitle || '') + (v.duration > 0 ? ' · ' + pct + '%' : '')
-        : CHAPTERS.length?'点击开始，自动打开待完成章节':'课程目录加载完成后会自动显示';
+        : d.mode==='preparing'?'正在打开待完成章节'
+        : CHAPTERS.length?'可以从章节列表查看任务':'课程目录加载完成后会自动显示';
     }
     if (nowRing) {
       const v = s.video || {};
@@ -736,16 +769,20 @@ function bindAccount() {
   }
 
   async function selectCourse(id) {
-    if (!App?.courseOpen || openingCourse) return;
+    if (!App?.courseOpen || openingCourse || loggingOut) return;
+    const account = accountRevision;
     openingCourse = true;
     overviewRequest++;
     snack('正在打开课程…');
     try {
       const result = await App.courseOpen(id);
+      if (account !== accountRevision) return;
       if (!result?.ok) { snack(result?.error || '课程打开失败'); return; }
       selectedCourse = id;
-      CHAPTERS = [];
-      RUNNER = {mounted:false,snap:{}};
+      if (!result.reused) {
+        CHAPTERS = [];
+        RUNNER = {mounted:false,snap:{}};
+      }
       renderCourses(); renderSideCourses(); renderChapters();
       const selected = COURSES.find(course => course.id === id);
       if ($('#ctxCourse')) $('#ctxCourse').textContent = selected?.name || '课程';
@@ -762,9 +799,107 @@ function bindAccount() {
   }
   let liveRefreshPromise=null;
   function refreshLiveOverview(){if(!liveRefreshPromise)liveRefreshPromise=loadCourses().then(()=>{renderCourses();renderSideCourses();renderChapters();renderQueue();}).finally(()=>{liveRefreshPromise=null;});return liveRefreshPromise;}
+  let examRequest=null, examCourse='', nextExamCheck=0;
+  let courseCheckRunning=false;
+  let courseClockRequest=false;
+  function stopCourseCheck() {
+    void App.courseCheck('stop').then(()=>{
+      if (courseCheckRunning) $('#courseCheckResult').textContent='已请求停止。';
+    }).catch(()=>{});
+  }
+  $('#courseCheckStop')?.addEventListener('click',stopCourseCheck);
+  App?.onCourseCheckStage?.(stage=>{
+    if (!courseCheckRunning) return;
+    const messages={opening:'正在打开课程检测入口…',verification:'请在原网页完成平台验证。',
+      confirmation:'请在原网页核对考试须知并确认进入。',manual:'请在原网页选择要处理的检测。',
+      filling:'正在使用模型填写…'};
+    $('#courseCheckResult').textContent=messages[stage]||'正在准备课程检测…';
+    if (['verification','confirmation','manual'].includes(stage)) {
+      platformWebVisible=true;
+      const label=$('#webPillLabel');
+      if(label)label.textContent='隐藏网页';
+      updateFab();
+    }
+  });
+  function refreshCourseCheckClock() {
+    const badge=$('#courseCheckClock');
+    if (!badge || !App?.courseCheckClock || courseClockRequest ||
+        (!platformWebVisible && !courseCheckRunning && badge.hidden)) return;
+    courseClockRequest=true;
+    void App.courseCheckClock().then(seconds=>{
+      badge.hidden=!Number.isFinite(seconds);
+      if (!badge.hidden) badge.textContent='考试剩余 '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+    }).catch(()=>{badge.hidden=true;}).finally(()=>{courseClockRequest=false;});
+  }
+  $('#courseCheckStart')?.addEventListener('click',()=>{
+    if (!App?.courseCheck) return;
+    const button=$('#courseCheckStart'), message=$('#courseCheckResult');
+    if (courseCheckRunning) {
+      stopCourseCheck();
+      return;
+    }
+    openDialog('确认课程检测规则','确认课程允许使用外部模型。每道题的题目截图会发给你配置的模型服务。限时检测请在原网页确认进入，开始后可能持续计时并自动交卷。',async()=>{
+      courseCheckRunning=true;
+      $('#courseCheckStop').hidden=false;
+      button.textContent='停止填写';
+      message.textContent='正在查找课程检测入口…';
+      try {
+        const result=await App.courseCheck('run-confirmed');
+        const counts='已填写 '+(result.filled||0)+' 题，保留原答案 '+(result.skipped||0)+' 题。';
+        message.textContent=result.ok?counts+'可在原网页核对。':(result.error||'填写中断')+' · '+counts;
+      } catch {
+        message.textContent='课程检测暂时不可用。';
+      } finally {
+        courseCheckRunning=false;
+        $('#courseCheckStop').hidden=true;
+        button.textContent='用模型填写课程检测';
+      }
+    });
+  });
+  function renderExams(result) {
+    const note=$('#examNote'), list=$('#examList');
+    if (!note || !list) return;
+    const items=result?.items || [];
+    list.replaceChildren(...items.map(item=>{
+      const row=document.createElement('li');
+      const title=document.createElement('span');
+      title.textContent=item.title;
+      row.append(title);
+      if (item.detail) {
+        const detail=document.createElement('small');
+        detail.textContent=item.detail;
+        row.append(detail);
+      }
+      return row;
+    }));
+    list.hidden=!items.length;
+    note.textContent=items.length?'按平台页面显示'
+      : result?.entry?'已找到考试入口。打开原网页的考试列表可查看安排。'
+      : result?.available?'当前页面未发现考试入口。'
+      : examCourse?'暂时无法读取考试信息。':'选择课程后查看考试。';
+  }
+  function refreshCourseExams(course) {
+    if (!App?.courseExams || !$('#courseExams')?.open) return;
+    if (course !== examCourse) {
+      examCourse=course;
+      nextExamCheck=0;
+      renderExams(null);
+    }
+    if (!course || examRequest || Date.now()<nextExamCheck) return;
+    nextExamCheck=Date.now()+4000;
+    examRequest=App.courseExams().then(result=>{
+      if (course===examCourse) renderExams(result);
+    }).catch(()=>{
+      if (course===examCourse) renderExams(null);
+    }).finally(()=>{examRequest=null;});
+  }
   async function pollCourseStatus() {
-    if (!App?.courseStatus) return;
+    if (!App?.courseStatus || loggingOut) return;
+    const account = accountRevision;
     const state=await App.courseStatus();
+    if (account !== accountRevision) return;
+    refreshCourseCheckClock();
+    refreshCourseExams(state.selected || '');
     const panel=$('#verificationPanel'), image=$('#verificationImage'), message=$('#verificationText');
     if (!panel) return;
     const verify=state.verification;

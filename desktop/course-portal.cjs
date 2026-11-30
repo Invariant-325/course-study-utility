@@ -2,7 +2,16 @@ const {readFrame,withDeadline}=require('./playback-deadline.cjs');
 const { createHash } = require('node:crypto');
 const { isPlatformUrl } = require('./browser-policy.cjs');
 const { catalogCode,refreshCatalogCode } = require('./page-catalog.cjs');
+const {readCourseExams} = require('./course-exams.cjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function courseIdentity(url) {
+  if (!isPlatformUrl(url)) return '';
+  const params = new URL(url).searchParams;
+  const course = params.get('courseid') || params.get('courseId');
+  const clazz = params.get('clazzid') || params.get('clazzId') || '';
+  return course ? JSON.stringify([course, clazz]) : '';
+}
 
 // These readers run in the platform's own renderer. No authentication result is
 // fabricated and no course URL/signature is constructed by the application.
@@ -118,10 +127,12 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
     try {
       const all = frames();if(all.length)state.error='';
       for(const frame of all){if(!/^https?:\/\/i\.chaoxing\.com(?:[:/]|$)/.test(frame.url))continue;
-        try{const p=await readFrame(frame, `(()=>{const e=document.querySelector('#personalName,.personalName,.user-name,#userName,#username,#space_nickname,.userInfo .name,.user-info .name');let name=(e?.textContent||e?.getAttribute('title')||'').trim();if(!name){const m=(document.body?.innerText||'').match(/账号[：:]\\s*([^\\n]{1,40})/);if(m)name=m[1].trim()}const img=document.querySelector('#userPhoto,.personalHead img,.personalPic img,.userInfo img,.user-info img,img[id*=head],img[class*=avatar],img[src*=portrait],img[src*=photo]');return{name:name.slice(0,60),avatar:img?.currentSrc||img?.src||''}})()`);if(p?.name)profile={name:p.name,avatar:isPlatformUrl(p.avatar)?p.avatar:''};}catch{}}
+        try{const p=await readFrame(frame, `(()=>{const e=document.querySelector('#personalName,.personalName,.user-name,#userName,#username,#space_nickname,.userInfo .name,.user-info .name');let name=(e?.textContent||e?.getAttribute('title')||'').trim();if(!name){const m=(document.body?.innerText||'').match(/账号[：:]\\s*([^\\n]{1,40})/);if(m)name=m[1].trim()}const img=document.querySelector('#userPhoto,.personalHead img,.personalPic img,.userInfo img,.user-info img,img[id*=head],img[class*=avatar],img[src*=portrait],img[src*=photo]');return{name:name.slice(0,60),avatar:img?.currentSrc||img?.src||''}})()`);if(generation!==startGeneration)return;if(p?.name)profile={name:p.name,avatar:isPlatformUrl(p.avatar)?p.avatar:''};}catch{}}
 
       // The course list can be embedded in cross-origin portal frames.
-      for (const links of await Promise.all(all.map(frame=>read(frame,readCourseLinks)))) if (links) remember(links);
+      const lists=await Promise.all(all.map(frame=>read(frame,readCourseLinks)));
+      if(generation!==startGeneration)return;
+      for (const links of lists) if (links) remember(links);
       let verification = null;
       const challenges=await Promise.all(all.map(frame=>read(frame,readChallenge)));
       for (const [index,frame] of all.entries()) {
@@ -203,6 +214,17 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
     scanCandidates() {return [...courses.values()].map(({id,url})=>({id,url}));},
     async list() { await tick(); return {ok:true,courses:[...courses.values()].map(({id,name,cover})=>({id,name,cover})),state:{...state},profile:{...profile}}; },
     status() { expirePreparation();return {...state,pendingStart,...(!state.error&&browser.info?.().error?{error:browser.info().error}:{})}; },
+    async exams() {
+      const course = selected;
+      if (!course || state.verification || state.phase === 'opening') return {available:false,items:[]};
+      const found = await Promise.all(frames().map(frame => read(frame,readCourseExams)));
+      if (course !== selected || state.verification) return {available:false,items:[]};
+      const items = new Map();
+      for (const result of found.filter(Boolean)) {
+        for (const item of result.items) items.set(JSON.stringify([item.title,item.detail]),item);
+      }
+      return {available:found.some(Boolean),entry:found.some(result => result?.entry),items:[...items.values()].slice(0,30)};
+    },
     async overview() {
       const values=await Promise.all(frames().map(frame=>readFrame(frame,catalogCode())));
       return values.find(value=>value?.ok)||{ok:false,reason:'no-catalog'};
@@ -230,11 +252,12 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
       if(pendingStart||state.phase==='running')return {ok:false,error:'任务执行中，停止后再刷新课程列表'};
       refreshBusy=true;
       try {
-        preparationError='';startGeneration++;selected=''; state.selected=''; courses.clear();state.count=0;attempted.clear(); state.phase='loading';
+        preparationError='';const generation=++startGeneration;selected=''; state.selected=''; courses.clear();state.count=0;attempted.clear(); state.phase='loading';
         await browser.home();
         const found=new Set();
         for(let page=0;page<40;page++) {
           await sleep(650); await tick();
+          if(generation!==startGeneration)return {ok:false,error:'课程刷新已取消'};
           const all=frames(); let next=false;
           for(const f of all) {
             if(!/\/visit\/(?:interaction|courses)/i.test(f.url))continue;
@@ -254,6 +277,16 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
       const result=await browser.goto(course.url); if(!result.ok)return result;
       await tick();return {ok:true,state:{...state}};
     },
+    reuseCurrent(id) {
+      const course = courses.get(String(id));
+      if (!course || course.id !== selected || refreshBusy ||
+          !['chapters','ready','running','complete','verification'].includes(state.phase)) return null;
+      const current = browser.info?.();
+      if (!current?.url || current.loading || current.error) return null;
+      const identity = courseIdentity(current.url);
+      if (!identity || identity !== courseIdentity(course.url)) return null;
+      return {ok:true,reused:true,state:{...state}};
+    },
     async start() {
       if(!selected)return {ok:false,error:'先从主界面选择一门课程'};
       preparationError='';state.error='';attempted.clear();pendingStart=true;pendingSince=Date.now();startGeneration++;
@@ -261,6 +294,13 @@ function createCoursePortal({ browser, interval = 1800,onActivity=()=>{},getStra
       return {ok:true,pending:true,state:{...state}};
     },
     cancelStart() { pendingStart=false;startGeneration++; },
+    reset() {
+      startGeneration++;
+      selected='';pendingStart=false;preparationError='';
+      courses.clear();attempted.clear();profile={name:'',avatar:''};
+      state={phase:'login',selected:'',verification:null,error:'',count:0};
+      onActivity(false);
+    },
     close() {stopped=true;pendingStart=false;startGeneration++;onActivity(false);clearInterval(timer);courses.clear();state.verification=null;},
     tick,
   };

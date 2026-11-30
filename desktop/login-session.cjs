@@ -6,14 +6,15 @@ const { isPlatformUrl, cookieUrl, cookieIdentity } = require('./browser-policy.c
 // restore snapshot; their server-side validity is never changed or extended.
 async function retainLogin(ses, userData, safeStorage, log = () => {}) {
   const file = path.join(userData, 'login-session.bin');
-  let timer, restoring = true, revision = 0, chain = Promise.resolve();
+  let timer, restoring = true, clearing = false, revision = 0, chain = Promise.resolve();
   const encrypted = safeStorage.isEncryptionAvailable();
   async function snapshot() {
-    if (!encrypted) return;
+    if (!encrypted || clearing) return;
     const currentRevision = revision;
     const cookies = (await ses.cookies.get({ session: true })).filter(c => isPlatformUrl(cookieUrl(c)));
     // Don't let an older async read overwrite a newer logout/change.
     if (currentRevision !== revision) return;
+    if (!cookies.length) { fs.rmSync(file, {force:true}); return; }
     const bytes = safeStorage.encryptString(JSON.stringify({ savedAt: Date.now(), cookies }));
     fs.mkdirSync(userData, { recursive: true });
     fs.writeFileSync(file + '.tmp', bytes);
@@ -21,7 +22,7 @@ async function retainLogin(ses, userData, safeStorage, log = () => {}) {
   }
   function changed() {
     revision++;
-    if (restoring) return;
+    if (restoring || clearing) return;
     clearTimeout(timer);
     timer = setTimeout(() => { chain = chain.then(snapshot).catch(() => log('login-save-failed')); }, 200);
   }
@@ -45,6 +46,21 @@ async function retainLogin(ses, userData, safeStorage, log = () => {}) {
   restoring = false;
   if (!encrypted) log('login-encryption-unavailable');
   return {
+    clear() {
+      clearing = true;
+      revision++;
+      clearTimeout(timer);
+      const operation = chain.then(async () => {
+        fs.rmSync(file, {force:true});
+        fs.rmSync(file + '.tmp', {force:true});
+        await ses.closeAllConnections();
+        await ses.clearStorageData();
+        await ses.cookies.flushStore();
+        ses.flushStorageData();
+      }).finally(() => { clearing = false; });
+      chain = operation.catch(() => {});
+      return operation;
+    },
     async flush() {
       clearTimeout(timer);
       await chain;

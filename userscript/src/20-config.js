@@ -159,18 +159,19 @@ const Config = (function () {
 
     // ---- pendingConfirm：用户"跳过并记录"的任务，跨刷新保留 ----
     // 存稳定的 courseId/chapterId/type#index，不存标题。
-    savePending(keys) {
+    savePending(keys, explicit = false) {
       const list = Array.from(keys || []);
-      return writeRaw('pendingConfirm', list.slice(0, 500));
+      return writeRaw(explicit ? 'pendingExplicit' : 'pendingConfirm', list.slice(0, 500));
     },
 
-    readPending() {
-      const stored = readRaw('pendingConfirm');
+    readPending(explicit = false) {
+      const stored = readRaw(explicit ? 'pendingExplicit' : 'pendingConfirm');
       if (!Array.isArray(stored)) return [];
       return stored.filter((item) => typeof item === 'string' && item);
     },
 
     clearPending() {
+      writeRaw('pendingExplicit', []);
       return writeRaw('pendingConfirm', []);
     },
 

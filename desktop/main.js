@@ -73,7 +73,7 @@ let isQuitting = false;
 let win = null;
 let browser = null;
 let coursePortal = null;
-let playbackController=null,manualQuiz=null,chapterQuizBridge=null,questionCapture=null;
+let playbackController=null,manualQuiz=null,chapterQuizBridge=null,questionCapture=null,courseCheck=null;
 const { createCoursePortal } = require('./course-portal.cjs');
 const { cleanChapterTitle } = require('./chapter-title.cjs');
 const { mergeCatalogProgress } = require('./page-catalog.cjs');
@@ -213,7 +213,8 @@ async function createWindow() {
     backgroundMaterial: 'mica',
     backgroundColor: '#00000000',
     autoHideMenuBar: true,
-    webPreferences: { icon:path.join(__dirname,'build/icon.ico'),preload: path.join(__dirname, 'preload.js'), contextIsolation: true,
+    icon: path.join(__dirname,'build/icon.ico'),
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true,
       nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
   win.loadFile(path.join(__dirname, 'ui', 'index.html')).catch(fatalStartup);
@@ -236,6 +237,12 @@ async function createWindow() {
   });
   questionCapture=require('./question-capture.cjs').createQuestionCapture({browser});
   chapterQuizBridge=require('./chapter-quiz-bridge.cjs').createChapterQuizBridge({browser,getPreferences:()=>({quizGateEnabled:store['cxNaturalWatch:cfg.quizGateEnabled']==='true',quizAutoSubmit:store['cxNaturalWatch:cfg.quizAutoSubmit']==='true'})});
+  courseCheck=require('./course-check.cjs').createCourseCheck({
+    browser,askVision,captureQuestion:questionCapture.captureCourseCheck,
+    getCourse:()=>coursePortal?.status().selected || '',
+    onStage:stage=>{if(win&&!win.isDestroyed())win.webContents.send('course:check-stage',stage);},
+    showPage:()=>{browser.setVisible(true);showMainWindow();},
+  });
   manualQuiz=require('./manual-quiz.cjs').createManualQuiz({browser,portal:coursePortal,playback:playbackController});
   coursePortal.refresh().catch(() => bootLog('course-list-unavailable'));
   win.on('close', event => {
@@ -616,7 +623,11 @@ function registerIpc() {
     const cache=store.courseProgressByAccount?.[account]||{};
     return batch.startAll(list.courses.filter(c=>cache[c.id]?.learningContent!=='none').map(c=>c.id));
   });
-  ipcMain.handle('playback:command',async(_e,action)=>{if(action==='pause'||action==='stop'){batch.cancel();await manualQuiz?.cancel();}else if(manualQuiz?.status().busy)return {ok:false,error:'正在做本章习题，暂停后再开始学习'};return playbackController?playbackController.command(action):{ok:false,error:'页面尚未就绪'};});
+  ipcMain.handle('playback:command',async(_e,action)=>{
+    if (action==='pause'||action==='stop') {batch.cancel();courseCheck?.stop();await manualQuiz?.cancel();}
+    else if (manualQuiz?.status().busy||courseCheck?.busy()) return {ok:false,error:'正在填写习题，停止后再开始学习'};
+    return playbackController?playbackController.command(action):{ok:false,error:'页面尚未就绪'};
+  });
   ipcMain.handle('study:resource',async(event,request)=>{if(event.sender!==(browser?.studyView||browser?.view)?.webContents||!isPlatformUrl(event.senderFrame?.url))return {ok:false,error:'不支持的任务来源'};return studyResources?studyResources.invoke(request):{ok:false,error:'任务接口未就绪'};});
   ipcMain.handle('quiz:capture',async(event,request)=>{if(event.sender!==browser?.view?.webContents||!isPlatformUrl(event.senderFrame?.url))return {ok:false,reason:'不支持的截图来源'};return questionCapture?questionCapture.capture(request):{ok:false,reason:'截图接口未就绪'};});
   ipcMain.handle('quiz:chapter',async(event,request)=>{if(event.sender!==browser?.view?.webContents||!isPlatformUrl(event.senderFrame?.url))return {ok:false,error:'不支持的来源'};return chapterQuizBridge?chapterQuizBridge.invoke(request):{ok:false};});
@@ -644,20 +655,52 @@ function registerIpc() {
   app.on('before-quit',()=>scanner.close());
   ipcMain.handle('courses:list', async () => {const result=coursePortal?await coursePortal.list():{ok:true,courses:[],state:{phase:'loading'}};const key=await progressNamespace();const cache=key?store.courseProgressByAccount?.[key]||{}:{};if(key)scanner.enqueue(coursePortal.scanCandidates().map(c=>({...c,account:key})));result.batch=batch.snapshot();result.courses=result.courses.map(c=>({...c,progress:cache[c.id]||null}));return result;});
   ipcMain.handle('courses:refresh', async() => {if(manualQuiz?.status().busy)await manualQuiz.cancel();return coursePortal?coursePortal.refresh():{ok:false};});
-  function switchStudyPage(open) {
+  function switchStudyPage(open, options) {
     if (!coursePortal || !playbackController) return {ok:false,error:'页面尚未就绪'};
     return playbackController.switchPage(async () => {
+      courseCheck?.stop();
       batch.cancel();
       if (manualQuiz?.status().busy) await manualQuiz.cancel();
       return open();
-    });
+    }, options);
   }
-  ipcMain.handle('courses:open', (_e,id) => switchStudyPage(() => coursePortal.open(id)));
+  let logoutTask;
+  ipcMain.handle('account:logout', event => {
+    if (event.sender !== win?.webContents || !loginSession || !browser) return {ok:false,error:'当前无法退出登录'};
+    logoutTask ??= switchStudyPage(async () => {
+      scanner.reset();
+      coursePortal.reset();
+      await browser.reset(() => loginSession.clear());
+      notifyCourseChanged();
+      const page=await browser.home();
+      return {ok:true,loginPageReady:page.ok};
+    }).catch(() => {
+      bootLog('login-clear-failed');
+      return {ok:false,error:'未能清除登录状态，请重试'};
+    }).finally(() => {logoutTask=null;});
+    return logoutTask;
+  });
+  ipcMain.handle('courses:open', (_e,id) => coursePortal?.reuseCurrent(id) ||
+    switchStudyPage(() => coursePortal.open(id), {autoStart:coursePortal?.status().selected !== String(id)}));
   ipcMain.handle('course:openChapter', (_e,chapter) => switchStudyPage(() => coursePortal.openChapter(chapter)));
   ipcMain.on('course:domChanged',event=>{if(event.sender===(browser?.studyView||browser?.view)?.webContents&&isPlatformUrl(event.senderFrame?.url))notifyCourseChanged();});
   ipcMain.handle('course:refreshProgress',()=>coursePortal?coursePortal.refreshProgress():{ok:false});
 
   ipcMain.handle('courses:status', () => coursePortal ? coursePortal.status() : {phase:'loading'});
+  ipcMain.handle('course:exams', () => coursePortal?.exams() || {available:false,items:[]});
+  ipcMain.handle('course:check-clock', event => event.sender===win?.webContents ? courseCheck?.clock() : null);
+  ipcMain.handle('course:check', async (event,action) => {
+    if (event.sender!==win?.webContents || !courseCheck) return {ok:false,error:'课程检测尚未就绪'};
+    if (action==='stop') {courseCheck.stop();return {ok:true};}
+    if (action!=='run-confirmed') return {ok:false,error:'请先核对课程规则'};
+    if (!resolveApiKey()) return {ok:false,error:'请先在设置中配置模型密钥'};
+    if (coursePortal?.status().verification?.kind==='login') return {ok:false,error:'请先完成平台登录'};
+    const playback=await playbackController.status();
+    if (playback.busy || batch.snapshot().active || manualQuiz?.status().busy || ['playing','working','preparing'].includes(playback.mode)) {
+      return {ok:false,error:'请先暂停当前学习'};
+    }
+    return courseCheck.run();
+  });
   ipcMain.handle('courses:start', () => playbackController?.command('start', {fromCatalog:true}) || {ok:false});
   ipcMain.handle('courses:cancel', () => {batch.cancel();playbackController?.cancelRecovery();coursePortal?.cancelStart();return {ok:true};});
   ipcMain.handle('window:control', (_event, action) => {

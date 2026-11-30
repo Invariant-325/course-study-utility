@@ -226,6 +226,19 @@ function createPlaybackController({browser, portal, resources, onRecovery = () =
     return recovery ? {ok:false} : portal.start();
   }
 
+  async function requestStart(fromCatalog) {
+    const wasTracking = !!tracking;
+    cancelRecovery();
+    const stamp = intent;
+    const observed = fromCatalog ? {course:portal.status()} : await observe();
+    if (intent !== stamp) return {ok:false,error:'已取消'};
+    const result = fromCatalog ? await portal.start() : await begin(observed);
+    if (intent === stamp && (result?.ok || wasTracking) && observed.course.selected) {
+      trackRecovery(observed.course.selected);
+    }
+    return result;
+  }
+
   async function command(action, {fromCatalog = false} = {}) {
     if (!['start','resume','pause','stop'].includes(action)) return {ok:false,error:'无效操作'};
     const stopping = action === 'pause' || action === 'stop';
@@ -238,25 +251,21 @@ function createPlaybackController({browser, portal, resources, onRecovery = () =
         await halt(action);
         return {ok:true};
       }
-      const wasTracking = !!tracking;
-      cancelRecovery();
-      const stamp = intent;
-      const observed = fromCatalog ? {course:portal.status()} : await observe();
-      if (intent !== stamp) return {ok:false,error:'已取消'};
-      const result = fromCatalog ? await portal.start() : await begin(observed);
-      if (intent === stamp && (result?.ok || wasTracking) && observed.course.selected) {
-        trackRecovery(observed.course.selected);
-      }
-      return result;
+      return requestStart(fromCatalog);
     });
   }
 
-  async function switchPage(open) {
+  async function switchPage(open, {autoStart = false} = {}) {
     cancelRecovery();
+    const stamp = intent;
     if (automatic) await automatic;
     return exclusive(async () => {
       await halt('stop');
-      return open();
+      const result = await open();
+      if (autoStart && result?.ok && intent === stamp) {
+        return {...result, start:await requestStart(true)};
+      }
+      return result;
     });
   }
 

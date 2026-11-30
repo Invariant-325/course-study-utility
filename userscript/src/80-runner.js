@@ -332,7 +332,6 @@ const Runner = (function () {
     if (media && !media.paused) media.pause();
     stopHostStudy('stop');
     R.pendingConfirm.add(key);
-    Config.savePending(R.pendingConfirm);
     Log.warn('保留为未确认，继续其他任务：' + reason);
     console.info('CX_PLAYBACK media-deferred');
     if (sm.state() === 'playing') sm.go('settling', 'media-deferred');
@@ -947,9 +946,9 @@ const Runner = (function () {
       if(gate==='blocked')return;
       if(gate==='handled'){if(isStale(token))return;await locateAndPlay(token,afterJobId);return;}
     }
-    const detail = CourseTree.enumerateDetail();
+    let detail = CourseTree.enumerateDetail();
     let jobs = detail.jobs;
-    const inaccessible = detail.inaccessible;
+    let inaccessible = detail.inaccessible;
 
     Log.debug('枚举任务点 ' + jobs.length + ' 个（文档 ' + detail.stats.documentCount + ' 个）');
     if (inaccessible.length) {
@@ -966,16 +965,26 @@ const Runner = (function () {
       );
     }
 
-    let pick = CourseTree.currentCatalogComplete?.()||Config.get('studyStrategy') === 'quiz-only' ? {job:null} : CourseTree.pickNextVideoTarget(jobs, afterJobId, { excludeKeys: R.pendingConfirm });
-    let target = pick.job;
+    const canPlay = Config.get('studyStrategy') !== 'quiz-only';
+    const selectMedia = () => canPlay && !CourseTree.currentCatalogComplete?.()
+      ? CourseTree.pickNextVideoTarget(jobs, afterJobId, {excludeKeys:R.pendingConfirm}).job : null;
+    let target = selectMedia();
 
-    if (!target && !jobs.length&&!CourseTree.currentCatalogComplete?.()) {
-      Log.info('未发现任务点，等待页面渲染（最多 8 秒）');
-      const waited = await CourseTree.waitForJobsChange('', 8000);
-      if (isStale(token)) return;
-      jobs = waited.jobs;
-      pick = Config.get('studyStrategy') === 'quiz-only' ? {job:null} : CourseTree.pickNextVideoTarget(jobs, afterJobId, { excludeKeys: R.pendingConfirm });
-      target = pick.job;
+    const active = CourseTree.catalogProgress().items.find(item => item.active);
+    const mediaMayStillLoad = () => jobs.every(job => ['document','unknown'].includes(job.type) ||
+      (job.type === 'video' && job.state === 'unknown' && !CourseTree.findVideoInJob(job)));
+    if (canPlay && !target && active?.pending !== 0 &&
+        (!jobs.length || (active?.pending > 0 && mediaMayStillLoad()))) {
+      Log.info('等待当前章节的播放器加载（最多 8 秒）');
+      const deadline = Date.now() + 8000;
+      do {
+        await Dom.waitTimeout(700);
+        if (isStale(token)) return;
+        detail = CourseTree.enumerateDetail();
+        ({jobs, inaccessible} = detail);
+        target = selectMedia();
+      } while (!target && !CourseTree.currentCatalogComplete?.() &&
+        mediaMayStillLoad() && Date.now() < deadline);
     }
 
     if (!target) {
@@ -1220,7 +1229,8 @@ const Runner = (function () {
     const job = R.currentJob;
     if (job && job.stableKey) {
       R.pendingConfirm.add(job.stableKey);
-      Config.savePending(R.pendingConfirm);
+      const explicit = !!window.__cxHost;
+      Config.savePending(new Set([...Config.readPending(explicit), job.stableKey]), explicit);
       Log.warn(
         '已跳过并记录待确认任务：' + job.title + '（key=' + job.stableKey + '）。跳过不等于完成，不计入成功数。'
       );
@@ -1260,7 +1270,8 @@ const Runner = (function () {
     R.boundCatalog = '';
     R.awaitingTries = 0;
     R.completion = null;
-    R.pendingConfirm = new Set(Config.readPending());
+    // Older desktop versions also persisted automatic deferrals in pendingConfirm.
+    R.pendingConfirm = new Set(Config.readPending(!!window.__cxHost));
 
     if (sm.state() !== 'stopped' && sm.state() !== 'idle') sm.reset();
     Log.info('开始：自然播放连播（1.0 倍速，不改进度）');
@@ -1366,7 +1377,7 @@ const Runner = (function () {
         }
       }
       if(continuePastUnclassified)await advance(token,true);
-      else await locateAndPlay(token, R.currentJob ? R.currentJob.id : null);
+      else await locateAndPlay(token, R.currentJob?.state === 'unknown' ? null : R.currentJob?.id);
     })().catch(function (e) {
       Log.error('继续失败：' + (e && e.message));
       block('继续失败：' + (e && e.message));

@@ -3,11 +3,17 @@ const { PORTAL_URL, isPlatformUrl, isAllowedNavigationUrl, isLandingUrl, clickCo
 
 function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, defaultMuted = false }) {
   const pages = [];
-  let active, closing = false, pinnedStudy = null;
+  let active, closing = false, resetting = false, pinnedStudy = null;
   const states = new WeakMap();
-  const blocked = () => {
+  const blocked = (value,stage) => {
     if(active)states.get(active).error='已阻止不受信任的网页：仅允许 HTTPS 平台页面';
     log('navigation-blocked');
+    // Authentication redirects can carry credentials in their query or path.
+    // Keep only the scheme and host in the local diagnostic log.
+    try {
+      const url=new URL(value);
+      log('navigation-blocked-detail: '+stage+' '+url.protocol+' '+(url.hostname||'(no host)'));
+    } catch {log('navigation-blocked-detail: '+stage+' invalid-url');}
   };
   // Request-level guard also covers loadURL(), HTTP redirects and iframe loads.
   // It is installed once on this dedicated platform session, not on the UI or
@@ -15,7 +21,7 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
   ses.webRequest.onBeforeRequest({urls:['<all_urls>']},(details,callback)=>{
     const documentRequest=details.resourceType==='mainFrame'||details.resourceType==='subFrame';
     const cancel=documentRequest&&details.url!=='about:blank'&&details.url!=='about:srcdoc'&&!isAllowedNavigationUrl(details.url);
-    if(cancel)blocked();callback({cancel});
+    if(cancel)blocked(details.url,'document-request');callback({cancel});
   });
   // 默认不展示网页内容：全程在后台运行，需要登录/扫码时才临时显示
   let viewVisible = false;
@@ -62,7 +68,8 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
     if (!page.webContents.isDestroyed()) page.webContents.close();
   }
   async function load(page, url) {
-    if (!isAllowedNavigationUrl(url)) {blocked();return { ok: false, error: '仅允许打开 HTTPS 平台页面' };}
+    if (resetting) return {ok:false,error:'正在退出登录'};
+    if (!isAllowedNavigationUrl(url)) {blocked(url,'load');return { ok: false, error: '仅允许打开 HTTPS 平台页面' };}
     const state = states.get(page);
     state.error = '';
     const request = (state.loadRequest || 0) + 1;
@@ -121,7 +128,7 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
     pages.push(page);
     activate(page);
     wc.setWindowOpenHandler(({ url }) => {
-      if (!isAllowedNavigationUrl(wc.getURL()) || (url !== 'about:blank' && !isAllowedNavigationUrl(url))) {blocked();return { action: 'deny' };}
+      if (!isAllowedNavigationUrl(wc.getURL()) || (url !== 'about:blank' && !isAllowedNavigationUrl(url))) {blocked(url,'popup');return { action: 'deny' };}
       if (pages.length >= 12) return { action: 'deny' };
       // Preserve opener, POST, and delayed about:blank navigation. Chromium owns
       // navigation; manually loadURL(url) here loses all three.
@@ -131,13 +138,13 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
       } }, createWindow: opts => create(opts,page).webContents };
     });
     wc.on('will-navigate', (event, url) => {
-      if (!isAllowedNavigationUrl(url)) {event.preventDefault();blocked();}
+      if (!isAllowedNavigationUrl(url)) {event.preventDefault();blocked(url,'navigate');}
     });
     wc.on('will-frame-navigate',event=>{
-      if(event.url!=='about:blank'&&event.url!=='about:srcdoc'&&!isAllowedNavigationUrl(event.url)){event.preventDefault();blocked();}
+      if(event.url!=='about:blank'&&event.url!=='about:srcdoc'&&!isAllowedNavigationUrl(event.url)){event.preventDefault();blocked(event.url,'frame');}
     });
     wc.on('will-redirect',(event,url)=>{
-      if(!isAllowedNavigationUrl(event.url||url)){event.preventDefault();blocked();}
+      if(!isAllowedNavigationUrl(event.url||url)){event.preventDefault();blocked(event.url||url,'redirect');}
     });
     wc.on('certificate-error',(event,_url,_error,_certificate,callback)=>{
       event.preventDefault();states.get(page).error='网页证书验证失败，已拒绝连接';log('certificate-rejected');callback(false);
@@ -185,6 +192,16 @@ function createCourseBrowser({ win, WebContentsView, ses, preload, inject, log, 
     setVisible: setViewVisible,
     isVisible: isViewVisible,
     goto(url) { return load(active, url); },
+    async reset(clearSession) {
+      resetting = true;
+      try {
+        pinnedStudy = null;
+        setViewVisible(false);
+        for (const page of [...pages].reverse()) dispose(page);
+        create();
+        await clearSession();
+      } finally { resetting = false; }
+    },
     async home() {
       const state = states.get(active);
       if (isLandingUrl(active.webContents.getURL())) {
