@@ -213,8 +213,7 @@ async function createWindow() {
     backgroundMaterial: 'mica',
     backgroundColor: '#00000000',
     autoHideMenuBar: true,
-    icon: path.join(__dirname,'build/icon.ico'),
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true,
+    webPreferences: { icon:path.join(__dirname,'build/icon.ico'),preload: path.join(__dirname, 'preload.js'), contextIsolation: true,
       nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
   win.loadFile(path.join(__dirname, 'ui', 'index.html')).catch(fatalStartup);
